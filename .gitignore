@@ -1,0 +1,28 @@
+# 运行时数据：账号、密码哈希、签名密钥、会话标题 —— 绝对不能公开
+data/
+*.key
+users.json
+owners.json
+secret.key
+
+# 附件与上传
+uploads/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 日志与临时文件
+*.log
+*.tmp
+*.bak

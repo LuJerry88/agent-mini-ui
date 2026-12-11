@@ -41,12 +41,46 @@ python server.py
 - **多对话**：左侧列表，新建 / 切换 / 删除，支持按标题搜索。
 - **对话持久化**：直接复用 agent-mini 自己的会话文件 `%USERPROFILE%\.agent-mini\sessions\*.json`，所以在命令行里聊过的会话，界面里能看到、能接着聊，反之亦然。
 - **模型选择**：从本地 Ollama（配置里的 `baseUrl`，当前是 `http://127.0.0.1:11435`）实时拉取模型列表，每个会话可以选不同模型。
-- **技能**：输入框上方的下拉列出工作区 `skills/*.md`，选中后本条消息自动附带该技能全文（发完自动清空，内容留在历史里）。
-  - **自动命中**：技能文件头部写 `keywords:`，输入框里出现触发词就自动挂上，提示语显示“自动命中”；手动改过下拉后不再自动顶掉，发完一条消息后解锁。
+- **技能**：技能库弹层里查看 / 安装 / 卸载，支持带脚本的技能包（详见下一节）。
+  - **自动命中**：技能头部写 `keywords:`，输入框里出现触发词就自动挂上，提示语显示“自动命中”；手动改过之后不再自动顶掉，发完一条消息后解锁。
 - **附件**：输入框左侧回形针、直接拖进输入框、或 Ctrl+V 粘贴图片都可以；文件保存到工作区 `uploads/`，消息里带上相对路径和绝对路径，模型用它原有的 `read_file` 去读。单个文件上限 100 MB。
 - **流式执行**：模型思考、工具调用（写文件 / 跑命令）实时显示，工具以标签形式列出，点标签看参数。
 - **运行统计**：每轮显示迭代次数、token 数、耗时。
 - **中断**：执行中点「停止」直接 kill 进程树。
+
+## 技能
+
+技能放在工作区 `skills/` 下，两种形态都认：
+
+```
+skills/
+├─ pdf/                     ← 目录式技能包（推荐，能带脚本）
+│  ├─ SKILL.md              ← 必需：frontmatter(name/description/keywords) + 正文
+│  ├─ REFERENCE.md          ← 可选：按需展开的补充资料
+│  └─ scripts/fill_form.py  ← 可选：可执行脚本，界面能直接运行
+└─ 周报模板.md               ← 老式单文件技能，只有提示词，继续兼容
+```
+
+目录结构遵循 GitHub 上通行的 Agent Skills 约定（`SKILL.md` + `scripts/` + `references/`），
+所以 [anthropics/skills](https://github.com/anthropics/skills) 这类仓库里的技能可以直接装。
+
+**安装**（技能库右上角「安装技能」）
+
+- **GitHub 仓库**：填 `https://github.com/anthropics/skills/tree/main/skills/pdf`，或 `owner/repo`、
+  `owner/repo/子路径@分支`。下载走 `codeload.github.com` 的 zip，解压后把含 `SKILL.md` 的那层目录整个搬进
+  `skills/`；仓库里有多个 `SKILL.md` 时会提示你用子路径指定。
+- **上传 zip**：把技能目录压成 zip 传上来。
+- **本地目录**：填本机路径，目录（或单个 `.md`）直接复制进 `skills/`。
+
+**调用**：选「用于本条」后，发出去的消息里除了 `SKILL.md` 正文，还会自动追加一段「本机已有资源」清单，
+列出技能目录的绝对路径和每个入口脚本的运行命令，模型据此用自己的 `shell` 工具去执行。
+
+**直接运行**：技能详情页把 `scripts/` 下的入口脚本列出来，填参数点「运行」，
+后端按扩展名选解释器（python / node / bash / powershell / cmd），工作目录设为技能目录，
+超时 120 秒，stdout/stderr 和退出码回显在界面上。脚本报 `ModuleNotFoundError` 时会直接提示缺哪个库。
+
+安全边界：运行只允许技能目录内的文件（`..` 越界直接拒），只认上表几种扩展名；
+但脚本本身是真的在本机跑的，装来源不明的技能前自己看一眼脚本内容。
 
 ## 需要注意
 
@@ -74,4 +108,4 @@ python server.py
 | `index.html` | 前端单页，无构建、无依赖 |
 | `start.bat` | 启动脚本（`--lan` 开放局域网，`--check` 自检） |
 | `allow-lan-firewall.bat` | 一键放行 8765 入站，需右键以管理员身份运行 |
-| `data/` | 会话标题/模型等界面元数据（`meta.json`）、账号（`users.json`）、会话归属（`owners.json`）、签名密钥（`secret.key`） |
+| `data/` | 会话标题/模型/分组等界面元数据（`meta.json`、`folders.json`）、账号（`users.json`）、会话归属（`owners.json`）、签名密钥（`secret.key`） |

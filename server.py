@@ -14,24 +14,28 @@ Agent Mini Web UI —— 给本地命令行 agent-mini 套一层图形外壳。
 """
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 import webbrowser
+import zipfile
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import URLError
-from urllib.parse import unquote
-from urllib.request import urlopen
+from urllib.parse import unquote, urlparse
+from urllib.request import Request, urlopen
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = APP_DIR / "data"
@@ -390,42 +394,441 @@ def _parse_front(text):
     return d, body
 
 
-def list_skills():
-    """工作区 skills/*.md 当作技能，内容随列表一起返回（文件都不大）。
+# --------------------------------------------------------------------------- #
+# 技能：目录式技能包（SKILL.md + scripts/），兼容老的单文件 .md
+#   目录结构参照 GitHub 上的 Agent Skills 约定：
+#     skills/<名字>/SKILL.md      —— frontmatter(name/description/keywords) + 正文
+#     skills/<名字>/scripts/*.py  —— 可执行脚本，模型用 shell 工具调用
+#     skills/<名字>/REFERENCE.md  —— 按需展开的补充资料
+# --------------------------------------------------------------------------- #
+SKILL_EXTS = {
+    ".py": "python", ".js": "node", ".mjs": "node", ".cjs": "node",
+    ".sh": "bash", ".ps1": "powershell", ".bat": "cmd", ".cmd": "cmd",
+}
+SKILL_RUN_TIMEOUT = 120
+SKILL_OUT_MAX = 40000
+SKILL_FILE_MAX = 300
+SKILL_SKIP_DIRS = {".git", "__pycache__", ".github", ".idea", ".vscode",
+                   "node_modules", ".venv", ".mypy_cache", ".pytest_cache"}
 
-    frontmatter 支持 keywords：逗号分隔的触发词，界面据此自动命中。
-    """
-    ws = Path(read_config()["workspace"])
-    d = ws / "skills"
+
+class SkillError(Exception):
+    """技能相关的可预期错误，直接回给界面。"""
+
+
+def skills_root():
+    return Path(read_config()["workspace"]) / "skills"
+
+
+def _safe_child(base, rel):
+    """把 rel 解析到 base 之内，越界就抛错。"""
+    base = base.resolve()
+    p = (base / str(rel or "").strip().lstrip("/\\")).resolve()
+    if p != base and base not in p.parents:
+        raise SkillError("路径越界")
+    return p
+
+
+def _skip_rel(rel):
+    return any(part in SKILL_SKIP_DIRS for part in Path(rel).parts)
+
+
+def _walk_files(d):
+    out = []
+    try:
+        for p in sorted(d.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(d).as_posix()
+            if _skip_rel(rel):
+                continue
+            try:
+                size = p.stat().st_size
+            except OSError:
+                continue
+            out.append({"path": rel, "size": size})
+            if len(out) >= SKILL_FILE_MAX:
+                break
+    except OSError:
+        pass
+    return out
+
+
+def _first_line(body):
+    for line in body.splitlines():
+        if line.strip():
+            return line.strip().lstrip("#").strip()
+    return ""
+
+
+def _split_kw(front):
+    raw = front.get("keywords", "") or front.get("触发词", "") or front.get("tags", "")
+    return [w.strip() for w in re.split(r"[,，、;；]", raw) if w.strip()]
+
+
+def _pick_name(front, path, desc):
+    name = (front.get("name") or "").strip()
+    if not name:
+        name = path.parent.name if path.name.upper() == "SKILL.MD" else path.stem
+    if name.lower() in ("skill", "readme", "index", "skills"):
+        name = desc[:24].strip() or path.stem
+    return name
+
+
+def build_skill_prompt(body, base, scripts, refs):
+    """把 SKILL.md 正文 + 本机可执行资源清单拼成喂给模型的提示词。"""
+    body = (body or "").strip()
+    if not scripts and not refs:
+        return body
+    lines = [body, "", "## 本机已有资源（技能自带，可直接使用）", ""]
+    if scripts:
+        lines.append("技能目录：%s" % base)
+        lines.append("")
+        lines.append("需要时用 shell 工具执行，先把工作目录切到上面这个目录：")
+        lines.append("")
+        for s in scripts:
+            hint = s.get("usage") or "%s \"%s\"" % (s["lang"], s["path"])
+            lines.append("- `%s` → `%s`" % (s["path"], hint))
+        lines.append("")
+        lines.append("不确定参数就先跑 `--help` 或空参数看用法，别猜。")
+    if refs:
+        lines.append("")
+        lines.append("配套文档（需要时再读）：" + "、".join("`%s`" % r for r in refs))
+    return "\n".join(lines)
+
+
+def _skill_from_dir(d):
+    md = d / "SKILL.md"
+    try:
+        txt = md.read_text("utf-8", errors="replace")
+    except OSError:
+        return None
+    front, body = _parse_front(txt)
+    desc = (front.get("description") or "").strip() or _first_line(body)
+    files = _walk_files(d)
+    scripts = []
+    for f in files:
+        lang = SKILL_EXTS.get(Path(f["path"]).suffix.lower())
+        if not lang:
+            continue
+        parts = Path(f["path"]).parts
+        lib = (parts[-1] == "__init__.py" or parts[-1].startswith("_")
+               or "helpers" in parts or "validators" in parts or "lib" in parts)
+        if lib:
+            # 带 __main__ 的再放出来，helper 里偶尔也有能单独跑的
+            try:
+                head = (d / f["path"]).read_text("utf-8", errors="replace")[:6000]
+                lib = "__main__" not in head
+            except OSError:
+                pass
+        scripts.append({"path": f["path"], "lang": lang, "size": f["size"],
+                        "runnable": not lib})
+    scripts.sort(key=lambda x: (len(Path(x["path"]).parts), x["path"]))
+    refs = [f["path"] for f in files
+            if f["path"].lower().endswith(".md") and f["path"].lower() != "skill.md"]
+    name = _pick_name(front, md, desc)
+    entries = [s for s in scripts if s["runnable"]][:10]
+    has_req = any(f["path"].lower() in ("requirements.txt", "scripts/requirements.txt") for f in files)
+    return {
+        "name": name,
+        "kind": "dir",
+        "file": "skills/%s/SKILL.md" % d.name,
+        "dir": "skills/%s" % d.name,
+        "abs": str(d),
+        "desc": desc[:120],
+        "chars": len(txt),
+        "keywords": _split_kw(front),
+        "license": (front.get("license") or "").strip(),
+        "allowed": (front.get("allowed-tools") or front.get("allowed_tools") or "").strip(),
+        "content": body.strip()[:20000],
+        "prompt": build_skill_prompt(body, str(d), entries, refs)[:24000],
+        "files": files,
+        "scripts": scripts,
+        "entries": len(entries),
+        "requirements": has_req,
+        "refs": refs,
+    }
+
+
+def _skill_from_file(p):
+    try:
+        txt = p.read_text("utf-8", errors="replace")
+    except OSError:
+        return None
+    front, body = _parse_front(txt)
+    desc = (front.get("description") or "").strip() or _first_line(body)
+    return {
+        "name": _pick_name(front, p, desc),
+        "kind": "file",
+        "file": "skills/%s" % p.name,
+        "dir": "",
+        "abs": str(p),
+        "desc": desc[:120],
+        "chars": len(txt),
+        "keywords": _split_kw(front),
+        "license": "",
+        "allowed": "",
+        "content": body.strip()[:20000],
+        "prompt": body.strip()[:20000],
+        "files": [{"path": p.name, "size": p.stat().st_size}],
+        "scripts": [],
+        "entries": 0,
+        "requirements": False,
+        "refs": [],
+    }
+
+
+def list_skills():
+    """扫工作区 skills/：目录式技能包优先，单文件 .md 兼容保留。"""
+    d = skills_root()
     out = []
     if not d.is_dir():
         return out
-    files = sorted(d.glob("*.md")) + sorted(d.glob("*/SKILL.md"))
-    for p in files:
+    try:
+        entries = sorted(d.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+    except OSError:
+        return out
+    for p in entries:
+        if p.is_dir():
+            if _skip_rel(p.name):
+                continue
+            sk = _skill_from_dir(p) if (p / "SKILL.md").is_file() else None
+            if sk:
+                out.append(sk)
+        elif p.suffix.lower() == ".md":
+            sk = _skill_from_file(p)
+            if sk:
+                out.append(sk)
+    # 同名时以目录式技能包为准，老的散装 .md 不再重复出现
+    dirs = {s["name"] for s in out if s["kind"] == "dir"}
+    return [s for s in out if s["kind"] == "dir" or s["name"] not in dirs]
+
+
+def _find_skill(name):
+    for sk in list_skills():
+        if sk["name"] == name or Path(sk["dir"] or sk["file"]).name == name:
+            return sk
+    return None
+
+
+# ---------- 安装 ---------- #
+def _fetch(url, timeout=90):
+    req = Request(url, headers={"User-Agent": "agent-mini-ui"})
+    with urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def parse_github_source(src):
+    """支持 https://github.com/o/r[/tree/ref/path] 与 o/r[/path][@ref]。"""
+    s = (src or "").strip()
+    if not s:
+        raise SkillError("请填写 GitHub 地址")
+    ref, path = "", ""
+    m = re.match(r"^(?:https?://)?(?:www\.)?github\.com/([^/\s]+)/([^/\s#?]+)"
+                 r"(?:/(?:tree|blob)/([^/\s]+)(?:/([^\s#?]+))?)?", s)
+    if m:
+        owner, repo, ref, path = m.group(1), m.group(2), m.group(3) or "", m.group(4) or ""
+    else:
+        body = s
+        if "@" in body.rsplit("/", 1)[-1]:
+            body, ref = body.rsplit("@", 1)
+        parts = [x for x in body.split("/") if x]
+        if len(parts) < 2:
+            raise SkillError("格式应为 owner/repo 或 GitHub 链接")
+        owner, repo, path = parts[0], parts[1], "/".join(parts[2:])
+    if repo.lower().endswith(".git"):
+        repo = repo[:-4]
+    return owner, repo, ref.strip(), path.strip("/")
+
+
+def _repo_zip(owner, repo, ref):
+    urls = []
+    if ref:
+        urls = ["https://codeload.github.com/%s/%s/zip/refs/heads/%s" % (owner, repo, ref),
+                "https://codeload.github.com/%s/%s/zip/refs/tags/%s" % (owner, repo, ref),
+                "https://codeload.github.com/%s/%s/zip/%s" % (owner, repo, ref)]
+    else:
+        urls = ["https://codeload.github.com/%s/%s/zip/refs/heads/main" % (owner, repo),
+                "https://codeload.github.com/%s/%s/zip/refs/heads/master" % (owner, repo)]
+    last = None
+    for u in urls:
         try:
-            txt = p.read_text("utf-8", errors="replace")
-        except OSError:
-            continue
-        front, body = _parse_front(txt)
-        desc = ""
-        for line in body.splitlines():
-            if line.strip():
-                desc = line.strip().lstrip("#").strip()
-                break
-        raw_kw = front.get("keywords", "") or front.get("触发词", "")
-        kws = [w.strip() for w in re.split(r"[,，、;；]", raw_kw) if w.strip()]
-        name = front.get("name") or (p.parent.name if p.name.upper() == "SKILL.MD" else p.stem)
-        if name.strip().lower() in ("skill", "readme", "index", "skills"):
-            name = desc[:24].strip() or p.stem
-        out.append({
-            "name": name,
-            "file": f"skills/{p.name}",
-            "desc": desc[:90],
-            "chars": len(body),
-            "keywords": kws,
-            "content": body.strip()[:12000],
-        })
-    return out
+            return _fetch(u)
+        except Exception as e:          # noqa: BLE001
+            last = e
+    raise SkillError("下载失败：%s" % last)
+
+
+def _extract_zip(data, dest):
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except Exception as e:              # noqa: BLE001
+        raise SkillError("不是有效的 zip：%s" % e)
+    total = 0
+    with zf:
+        for info in zf.infolist():
+            name = info.filename
+            if name.startswith("/") or ".." in Path(name).parts:
+                continue
+            total += info.file_size
+            if total > 300 * 1024 * 1024:
+                raise SkillError("压缩包太大了")
+            zf.extract(info, dest)
+
+
+def _install_tree(src, name_hint=""):
+    root = skills_root()
+    root.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^\w\u4e00-\u9fa5.-]+", "-", (name_hint or src.name).strip()).strip("-.") or "skill"
+    dest = root / slug
+    i = 2
+    while dest.exists():
+        dest = root / ("%s-%d" % (slug, i))
+        i += 1
+    shutil.copytree(src, dest, ignore=shutil.ignore_patterns(*SKILL_SKIP_DIRS, "*.pyc"))
+    return dest
+
+
+def install_skill_zip(data, path_hint="", name_hint=""):
+    tmp = Path(tempfile.mkdtemp(prefix="amskill_"))
+    try:
+        _extract_zip(data, tmp)
+        subs = [p for p in tmp.iterdir() if p.is_dir()]
+        base = subs[0] if len(subs) == 1 else tmp
+        if path_hint:
+            cand = base / path_hint
+            if not cand.is_dir():
+                cand = tmp / path_hint
+            if not cand.is_dir():
+                raise SkillError("压缩包里没有这个路径：%s" % path_hint)
+            base = cand
+        if (base / "SKILL.md").is_file():
+            src = base
+        else:
+            found = sorted({p.parent for p in base.rglob("SKILL.md")})
+            if not found:
+                raise SkillError("没找到 SKILL.md，不像标准技能包")
+            if len(found) > 1:
+                rels = [f.relative_to(base).as_posix() for f in found][:15]
+                raise SkillError("包含多个技能，请指定路径其一：" + "、".join(rels))
+            src = found[0]
+        return _install_tree(src, name_hint or src.name)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def install_skill_github(src, path_hint="", ref="", name_hint=""):
+    owner, repo, ref2, path2 = parse_github_source(src)
+    data = _repo_zip(owner, repo, ref or ref2)
+    return install_skill_zip(data, path_hint or path2, name_hint)
+
+
+def install_skill_local(raw):
+    p = Path(str(raw or "").strip().strip('"'))
+    if not p.exists():
+        raise SkillError("路径不存在：%s" % p)
+    if p.is_file() and p.suffix.lower() == ".md":
+        root = skills_root()
+        root.mkdir(parents=True, exist_ok=True)
+        dest = root / p.name
+        shutil.copy2(p, dest)
+        return dest
+    if not p.is_dir():
+        raise SkillError("请给技能目录或 .md 文件")
+    src = p
+    if not (src / "SKILL.md").is_file():
+        found = sorted({x.parent for x in src.rglob("SKILL.md")})
+        if len(found) != 1:
+            raise SkillError("目录里没有唯一的 SKILL.md")
+        src = found[0]
+    return _install_tree(src, src.name)
+
+
+def remove_skill(name):
+    sk = _find_skill(name)
+    if not sk:
+        raise SkillError("找不到技能：%s" % name)
+    root = skills_root().resolve()
+    target = Path(sk["abs"])
+    if target.resolve() == root or root not in target.resolve().parents:
+        raise SkillError("只能删除 skills 目录下的技能")
+    if sk["kind"] == "dir":
+        shutil.rmtree(target, ignore_errors=True)
+    else:
+        target.unlink()
+    return sk["name"]
+
+
+def read_skill_file(name, rel):
+    sk = _find_skill(name)
+    if not sk or sk["kind"] != "dir":
+        raise SkillError("找不到技能")
+    base = Path(sk["abs"])
+    f = _safe_child(base, rel)
+    if not f.is_file():
+        raise SkillError("文件不存在")
+    if f.stat().st_size > 300 * 1024:
+        raise SkillError("文件太大，不在界面里预览")
+    try:
+        txt = f.read_text("utf-8", errors="replace")
+    except OSError as e:
+        raise SkillError("读取失败：%s" % e)
+    return {"name": sk["name"], "path": rel, "text": txt}
+
+
+def _skill_cmd(lang, script_path, args):
+    if lang == "python":
+        exe = sys.executable
+        return [exe, str(script_path)] + args
+    if lang == "node":
+        return [shutil.which("node") or "node", str(script_path)] + args
+    if lang == "bash":
+        return [shutil.which("bash") or "bash", str(script_path)] + args
+    if lang == "powershell":
+        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(script_path)] + args
+    if lang == "cmd":
+        return ["cmd", "/c", str(script_path)] + args
+    raise SkillError("不认识的脚本类型")
+
+
+def run_skill_script(name, script, args="", timeout=None):
+    sk = _find_skill(name)
+    if not sk:
+        raise SkillError("找不到技能：%s" % name)
+    if sk["kind"] != "dir":
+        raise SkillError("这个技能只有说明文字，没有脚本")
+    base = Path(sk["abs"])
+    f = _safe_child(base, script)
+    if not f.is_file():
+        raise SkillError("脚本不存在：%s" % script)
+    lang = SKILL_EXTS.get(f.suffix.lower())
+    if not lang:
+        raise SkillError("不支持这种脚本：%s" % f.suffix)
+    extra = shlex.split(args or "", posix=False)
+    cmd = _skill_cmd(lang, f, extra)
+    tmo = max(5, min(int(timeout or SKILL_RUN_TIMEOUT), 600))
+    env = os.environ.copy()
+    env.pop("PYTHONNOUSERSITE", None)
+    env.pop("PYTHONPATH", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, cwd=str(base), env=env, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=tmo)
+    except subprocess.TimeoutExpired:
+        raise SkillError("执行超时（%d 秒）" % tmo)
+    except Exception as e:              # noqa: BLE001
+        raise SkillError("启动失败：%s" % e)
+    return {
+        "ok": p.returncode == 0,
+        "code": p.returncode,
+        "out": (p.stdout or "")[-SKILL_OUT_MAX:],
+        "err": (p.stderr or "")[-8000:],
+        "ms": int((time.time() - t0) * 1000),
+        "cmd": " ".join(cmd),
+    }
 
 
 def list_models():
@@ -565,6 +968,17 @@ class Handler(BaseHTTPRequestHandler):
             if not can_see(sid, u):
                 return self._json({"error": "无权访问这个对话"}, 403)
             return self._json(read_session(sid))
+        if p == "/api/skill/file":
+            u = self._need_auth()
+            if not u:
+                return
+            from urllib.parse import parse_qs
+            qs = parse_qs(urlparse(self.path).query)
+            try:
+                return self._json(read_skill_file((qs.get("name") or [""])[0],
+                                                  (qs.get("path") or [""])[0]))
+            except SkillError as e:
+                return self._json({"error": str(e)}, 400)
         return self._json({"error": "not found"}, 404)
 
     def _bootstrap(self, user):
@@ -659,6 +1073,8 @@ class Handler(BaseHTTPRequestHandler):
         # 上传是原始字节流，必须自己读完 body，不能走统一的 JSON 解析
         if p == "/api/upload":
             return self.upload(user)
+        if p == "/api/skills/zip":
+            return self.skill_zip()
         body = self._body()
 
         if p == "/api/chat":
@@ -714,6 +1130,39 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/skills":
             return self._json(list_skills())
 
+        if p == "/api/skills/install":
+            try:
+                local = (body.get("local") or "").strip()
+                if local:
+                    dest = install_skill_local(local)
+                else:
+                    dest = install_skill_github(body.get("source") or "",
+                                                body.get("path") or "",
+                                                body.get("ref") or "",
+                                                body.get("name") or "")
+            except SkillError as e:
+                return self._json({"error": str(e)}, 400)
+            except Exception as e:       # noqa: BLE001
+                return self._json({"error": "安装失败：%s" % e}, 500)
+            return self._json({"ok": True, "installed": dest.name, "skills": list_skills()})
+
+        if p == "/api/skills/run":
+            try:
+                res = run_skill_script(body.get("name") or "", body.get("script") or "",
+                                       body.get("args") or "", body.get("timeout"))
+            except SkillError as e:
+                return self._json({"error": str(e)}, 400)
+            except Exception as e:       # noqa: BLE001
+                return self._json({"error": "执行失败：%s" % e}, 500)
+            return self._json(res)
+
+        if p == "/api/skills/remove":
+            try:
+                gone = remove_skill(body.get("name") or "")
+            except SkillError as e:
+                return self._json({"error": str(e)}, 400)
+            return self._json({"ok": True, "removed": gone, "skills": list_skills()})
+
         if p == "/api/folders":
             return self._json(folder_op(body))
 
@@ -766,6 +1215,32 @@ class Handler(BaseHTTPRequestHandler):
             "ok": True, "name": name, "rel": f"uploads/{folder}/{dest.name}",
             "abs": str(dest), "size": got,
         })
+
+    # ---------- 技能包 zip 上传：直接解到 skills/ 下 ----------
+    def skill_zip(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return self._json({"error": "空文件"}, 400)
+        if length > UPLOAD_MAX:
+            return self._json({"error": "zip 不能超过 100 MB"}, 413)
+        buf = bytearray()
+        while len(buf) < length:
+            chunk = self.rfile.read(min(65536, length - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        path_hint = unquote(self.headers.get("X-Path") or "")
+        name_hint = unquote(self.headers.get("X-Name") or "")
+        try:
+            dest = install_skill_zip(bytes(buf), path_hint, name_hint)
+        except SkillError as e:
+            return self._json({"error": str(e)}, 400)
+        except Exception as e:           # noqa: BLE001
+            return self._json({"error": "安装失败：%s" % e}, 500)
+        return self._json({"ok": True, "installed": dest.name, "skills": list_skills()})
 
     # ---------- 核心：跑一轮对话 ----------
     def chat(self, body, user):

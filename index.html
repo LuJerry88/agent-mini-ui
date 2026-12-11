@@ -472,6 +472,43 @@
   }
   .m-empty{text-align:center;color:var(--sub);font-size:12.5px;padding:34px 0}
 
+  /* 技能详情 / 脚本运行 / 安装面板 */
+  .tag{font-size:10.5px;padding:1px 7px;border-radius:999px;border:1px solid var(--line);background:var(--bg);color:var(--sub)}
+  .tag.on{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent)}
+  .tag.warn{border-color:var(--line);color:var(--sub)}
+  .sk-sec{margin-top:14px}
+  .sk-sec h4{font-size:11.5px;color:var(--sub);font-weight:600;margin:0 0 7px;letter-spacing:.02em}
+  .frow{display:flex;align-items:center;gap:7px;padding:5px 8px;border:1px solid var(--line);
+    border-radius:8px;background:var(--bg);font-size:12px;margin-bottom:5px}
+  .frow .fp{font-family:ui-monospace,Consolas,monospace;font-size:11.5px;
+    overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+  .frow .fs{color:var(--sub);font-size:10.5px;flex:0 0 auto}
+  .frow .lang{font-size:10px;padding:0 6px;border-radius:4px;background:var(--accent-soft);
+    color:var(--accent);flex:0 0 auto;font-family:ui-monospace,Consolas,monospace}
+  .frow input.arg{flex:0 0 120px;width:120px;padding:3px 7px;border-radius:6px;border:1px solid var(--line);
+    background:var(--bg-soft);font-size:11px;font-family:ui-monospace,Consolas,monospace;outline:none}
+  .frow input.arg:focus{border-color:var(--accent-line)}
+  .frow .btn-sm{flex:0 0 auto}
+  .run-out{margin:0 0 8px;padding:9px 10px;border-radius:8px;border:1px solid var(--line);background:var(--code-bg);
+    font-family:ui-monospace,Consolas,monospace;font-size:11.3px;line-height:1.62;
+    white-space:pre-wrap;word-break:break-word;max-height:30vh;overflow:auto;color:var(--text-2)}
+  .run-out.err{border-color:var(--danger);color:var(--danger)}
+  .m-tabs{display:flex;gap:6px;margin-bottom:12px}
+  .m-tabs button{font-size:12px;padding:5px 12px;border-radius:7px;border:1px solid var(--line);
+    background:var(--bg);color:var(--sub)}
+  .m-tabs button.on{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent)}
+  .fld{display:flex;flex-direction:column;gap:5px;margin-bottom:10px}
+  .fld label{font-size:11.5px;color:var(--sub)}
+  .fld input{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);
+    background:var(--bg-soft);font-size:12.5px;outline:none}
+  .fld input:focus{border-color:var(--accent-line)}
+  .tip{font-size:11px;color:var(--sub);line-height:1.65;text-align:left}
+  .tip code{font-family:ui-monospace,Consolas,monospace;font-size:10.5px;background:var(--bg);
+    border:1px solid var(--line);border-radius:4px;padding:0 4px;margin:0 1px;white-space:nowrap}
+  .ins-msg{font-size:11.5px;margin-top:8px;min-height:16px}
+  .ins-msg.err{color:var(--danger)}
+  .ins-msg.ok{color:var(--ok)}
+
   .toast{
     position:fixed;left:50%;bottom:96px;transform:translateX(-50%) translateY(8px);
     background:var(--text);color:var(--bg);padding:8px 15px;border-radius:9px;font-size:12.5px;
@@ -663,6 +700,7 @@
     <div class="m-head">
       <h3 id="skillTitle">技能库</h3>
       <div class="grow"><input id="skillSearch" placeholder="搜索技能名或触发词" autocomplete="off"></div>
+      <button class="btn-sm" id="skillInstall">安装技能</button>
       <button class="icon-btn" id="skillClose" title="关闭">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
       </button>
@@ -730,7 +768,7 @@ const state = {
   filter: '', atts: [], uploading: 0,
   collapsed: {}, theme: 'light',
   skillManual: null, skillAuto: null, skillMute: '',
-  skillView: null, skillQuery: ''
+  skillView: null, skillQuery: '', skillInstall: null
 };
 
 /* ================= 基础工具 ================= */
@@ -1317,40 +1355,41 @@ function renderSkillCount() {
 /* 技能库弹层 */
 function openSkills() {
   state.skillView = null;
+  state.skillInstall = null;
   state.skillQuery = '';
   $('#skillSearch').value = '';
   $('#skillLayer').hidden = false;
+  $('#skillSearch').hidden = false;
   renderSkillBody();
   setTimeout(() => $('#skillSearch').focus(), 80);
 }
 function closeSkills() { $('#skillLayer').hidden = true; }
 
+function skillTags(s) {
+  const out = [];
+  out.push(s.kind === 'dir' ? '<span class="tag on">技能包</span>' : '<span class="tag warn">单文件</span>');
+  const n = s.entries != null ? s.entries : (s.scripts || []).length;
+  out.push(n > 0 ? '<span class="tag on">脚本 ' + n + '</span>' : '<span class="tag warn">仅提示词</span>');
+  return out.join('');
+}
+
 function renderSkillBody() {
   const box = $('#skillBody');
   const q = state.skillQuery.trim().toLowerCase();
 
-  if (state.skillView) {
-    const sk = state.skills.find(s => s.name === state.skillView);
-    if (!sk) { state.skillView = null; return renderSkillBody(); }
-    $('#skillTitle').textContent = '技能详情';
-    box.innerHTML =
-      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
-      '<b style="font-size:14px">' + esc(sk.name) + '</b>' +
-      '<span style="font-size:11.5px;color:var(--sub)">' + sk.chars + ' 字 · ' + esc(sk.file) + '</span>' +
-      '<button class="btn-sm" id="skBack" style="margin-left:auto">返回列表</button>' +
-      '<button class="btn-sm primary" id="skUse">用于本条消息</button></div>' +
-      (sk.keywords.length ? '<div class="kws" style="margin-top:8px">' +
-        sk.keywords.map(k => '<span class="kw">' + esc(k) + '</span>').join('') + '</div>' : '') +
-      '<pre class="sk-full">' + esc(sk.content) + '</pre>';
-    $('#skBack').onclick = () => { state.skillView = null; renderSkillBody(); };
-    $('#skUse').onclick = () => {
-      setSkillManual(sk.name);
-      closeSkills();
-      toast('已选用技能「' + sk.name + '」');
-      $('#input').focus();
-    };
-    return;
+  if (state.skillInstall) {
+    $('#skillTitle').textContent = '安装技能';
+    $('#skillSearch').hidden = true;
+    return renderInstallPanel(box);
   }
+  $('#skillSearch').hidden = false;
+
+  if (state.skillView) {
+    $('#skillTitle').textContent = '技能详情';
+    $('#skillSearch').hidden = true;
+    return renderSkillDetail(box);
+  }
+  $('#skillSearch').hidden = false;
 
   $('#skillTitle').textContent = '技能库';
   let list = state.skills;
@@ -1362,13 +1401,14 @@ function renderSkillBody() {
   if (!list.length) {
     box.innerHTML = '<div class="m-empty">' +
       (state.skills.length ? '没有匹配的技能' :
-        '工作区里还没有技能。在 workspace/skills/ 放 .md 文件即可出现在这里。') + '</div>';
+        '工作区里还没有技能。点右上角「安装技能」从 GitHub 拉一个，或把技能目录放进 workspace/skills/。') + '</div>';
     return;
   }
   box.innerHTML = '<div class="sk-grid">' + list.map(s =>
     '<div class="sk-card">' +
     '<div class="sk-top"><b title="' + esc(s.name) + '">' + esc(s.name) + '</b>' +
-    '<span class="sk-n">' + s.chars + ' 字</span></div>' +
+    '<span class="sk-n">' + (s.chars || 0) + ' 字</span></div>' +
+    '<div class="kws">' + skillTags(s) + '</div>' +
     (s.desc ? '<p class="sk-desc">' + esc(s.desc) + '</p>' : '') +
     (s.keywords.length ? '<div class="kws">' +
       s.keywords.slice(0, 6).map(k => '<span class="kw">' + esc(k) + '</span>').join('') + '</div>' : '') +
@@ -1386,6 +1426,266 @@ function renderSkillBody() {
     state.skillView = b.dataset.view;
     renderSkillBody();
   });
+}
+
+/* ---------- 技能详情：文件、脚本、运行 ---------- */
+function renderSkillDetail(box) {
+  const sk = state.skills.find(s => s.name === state.skillView);
+  if (!sk) { state.skillView = null; return renderSkillBody(); }
+  const scripts = (sk.scripts || []).filter(s => s.runnable !== false);
+  const files = sk.files || [];
+
+  let h = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+    '<b style="font-size:14px">' + esc(sk.name) + '</b>' + skillTags(sk) +
+    '<span style="font-size:11.5px;color:var(--sub)">' + (sk.chars || 0) + ' 字 · ' + esc(sk.dir || sk.file) + '</span>' +
+    '<button class="btn-sm" id="skBack" style="margin-left:auto">返回列表</button>' +
+    (sk.kind === 'dir' ? '<button class="btn-sm" id="skDel">卸载</button>' : '') +
+    '<button class="btn-sm primary" id="skUse">用于本条消息</button></div>';
+
+  if (sk.desc) h += '<p class="sk-desc" style="margin:9px 0 0;-webkit-line-clamp:4">' + esc(sk.desc) + '</p>';
+  if (sk.keywords.length) h += '<div class="kws" style="margin-top:8px">' +
+    sk.keywords.map(k => '<span class="kw">' + esc(k) + '</span>').join('') + '</div>';
+
+  if (scripts.length) {
+    const show = scripts.slice(0, 8);
+    h += '<div class="sk-sec"><h4>可执行脚本 ' + scripts.length + ' 个 · 点「运行」直接在本机执行</h4>';
+    show.forEach(s => {
+      h += '<div class="frow"><span class="lang">' + esc(s.lang) + '</span>' +
+        '<span class="fp" title="' + esc(s.path) + '">' + esc(s.path) + '</span>' +
+        '<input class="arg" data-arg="' + esc(s.path) + '" placeholder="参数（可空）">' +
+        '<button class="btn-sm primary" data-run="' + esc(s.path) + '">运行</button></div>' +
+        '<pre class="run-out" data-out="' + esc(s.path) + '" hidden></pre>';
+    });
+    if (scripts.length > show.length) {
+      h += '<div class="tip">另有 ' + (scripts.length - show.length) + ' 个脚本没列出，可在下方文件列表里查看。</div>';
+    }
+    h += '<div class="tip">工作目录就是技能目录，脚本里的相对路径可以直接用；超时 120 秒，输出最多保留 4 万字符。' +
+      (sk.requirements ? '这个技能带 requirements.txt，脚本报缺库时可以先在技能目录执行 <code>python -m pip install -r requirements.txt</code>。' : '') +
+      '</div></div>';
+  } else {
+    h += '<div class="sk-sec"><div class="tip">这个技能只有说明文字，没有附带脚本：用「用于本条」把说明当成提示词发给模型。</div></div>';
+  }
+
+  if (files.length) {
+    const show = files.slice(0, 60);
+    const collapse = files.length > 6;
+    h += '<div class="sk-sec"><h4>文件 ' + files.length + ' 个 · 点文本文件可预览' +
+      (collapse ? ' <button class="btn-sm" id="skFilesToggle">展开</button>' : '') + '</h4>' +
+      '<div id="skFiles"' + (collapse ? ' hidden' : '') + '>';
+    show.forEach(f => {
+      const text = /\.(md|markdown|txt|py|js|mjs|json|ya?ml|sh|ps1|bat|cmd|css|html?|csv|ini|toml)$/i.test(f.path);
+      h += '<div class="frow"' + (text ? ' data-file="' + esc(f.path) + '" style="cursor:pointer"' : '') + '>' +
+        '<span class="fp">' + esc(f.path) + '</span><span class="fs">' + fmtSize(f.size) + '</span></div>';
+    });
+    if (files.length > show.length) {
+      h += '<div class="tip">还有 ' + (files.length - show.length) + ' 个文件没列出</div>';
+    }
+    h += '</div><pre class="sk-full" id="skFileView" hidden></pre></div>';
+  }
+
+  h += '<div class="sk-sec"><h4>技能说明</h4><pre class="sk-full">' + esc(sk.content) + '</pre></div>';
+  box.innerHTML = h;
+
+  $('#skBack').onclick = () => { state.skillView = null; renderSkillBody(); };
+  if ($('#skFilesToggle')) {
+    $('#skFilesToggle').onclick = () => {
+      const box2 = $('#skFiles');
+      box2.hidden = !box2.hidden;
+      $('#skFilesToggle').textContent = box2.hidden ? '展开' : '收起';
+    };
+  }
+  $('#skUse').onclick = () => {
+    setSkillManual(sk.name);
+    closeSkills();
+    toast('已选用技能「' + sk.name + '」');
+    $('#input').focus();
+  };
+  if ($('#skDel')) {
+    $('#skDel').onclick = async () => {
+      if (!confirm('卸载技能「' + sk.name + '」？文件夹会被整个删掉。')) return;
+      try {
+        const r = await fetch('/api/skills/remove', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: sk.name }),
+        });
+        const d = await r.json();
+        if (!r.ok || d.error) return toast('✗ ' + (d.error || r.status));
+        if (d.skills) { state.skills = d.skills; renderSkillCount(); }
+        state.skillView = null;
+        renderSkillBody();
+        toast('已卸载「' + sk.name + '」');
+      } catch (e) { toast('✗ ' + (e.message || e)); }
+    };
+  }
+  box.querySelectorAll('[data-run]').forEach(b => {
+    b.onclick = () => {
+      const path = b.dataset.run;
+      const argEl = box.querySelector('[data-arg="' + path.replace(/"/g, '\\"') + '"]');
+      const out = box.querySelector('[data-out="' + path.replace(/"/g, '\\"') + '"]');
+      runSkillScript(sk.name, path, argEl ? argEl.value : '', out, b);
+    };
+  });
+  box.querySelectorAll('[data-file]').forEach(r => {
+    r.onclick = async () => {
+      const view = $('#skFileView');
+      view.hidden = false;
+      view.textContent = '读取中…';
+      try {
+        const resp = await fetch('/api/skill/file?name=' + encodeURIComponent(sk.name) +
+          '&path=' + encodeURIComponent(r.dataset.file));
+        const d = await resp.json();
+        view.textContent = resp.ok ? d.text : ('✗ ' + (d.error || resp.status));
+      } catch (e) { view.textContent = '✗ ' + (e.message || e); }
+    };
+  });
+}
+
+async function runSkillScript(name, script, args, pre, btn) {
+  pre.hidden = false;
+  pre.classList.remove('err');
+  pre.textContent = '运行中…';
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/skills/run', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, script, args }),
+    });
+    const d = await r.json();
+    if (!r.ok || d.error) {
+      pre.classList.add('err');
+      pre.textContent = '✗ ' + (d.error || ('HTTP ' + r.status));
+      return;
+    }
+    const parts = [];
+    if (d.cmd) parts.push('$ ' + d.cmd);
+    if (d.out) parts.push(d.out.replace(/\s+$/, ''));
+    if (d.err) parts.push('[stderr]\n' + d.err.replace(/\s+$/, ''));
+    parts.push('[exit ' + d.code + ' · ' + d.ms + ' ms]');
+    const miss = /ModuleNotFoundError: No module named '([^']+)'/.exec(d.err || '');
+    if (miss) {
+      parts.push('缺 Python 依赖：' + miss[1] +
+        '\n可以在技能目录执行  python -m pip install ' + miss[1] + '  后再试');
+    }
+    pre.classList.toggle('err', !d.ok);
+    pre.textContent = parts.join('\n');
+  } catch (e) {
+    pre.classList.add('err');
+    pre.textContent = '✗ ' + (e.message || e);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------- 安装面板 ---------- */
+function afterInstall(d, say) {
+  if (d.skills) { state.skills = d.skills; renderSkillCount(); }
+  say('已安装：' + d.installed, 'ok');
+  toast('已安装技能「' + d.installed + '」');
+  setTimeout(() => {
+    state.skillInstall = null;
+    state.skillView = d.installed;
+    renderSkillBody();
+  }, 600);
+}
+
+function renderInstallPanel(box) {
+  const tab = state.skillInstall;
+  const tabs = [['gh', 'GitHub 仓库'], ['zip', '上传 zip'], ['local', '本地目录']];
+  let h = '<div class="m-tabs">' + tabs.map(([k, label]) =>
+    '<button data-tab="' + k + '"' + (tab === k ? ' class="on"' : '') + '>' + label + '</button>').join('') +
+    '<button data-tab="none" style="margin-left:auto">返回技能库</button></div>';
+
+  if (tab === 'gh') {
+    h += '<div class="fld"><label>仓库地址</label>' +
+      '<input id="insSrc" placeholder="https://github.com/anthropics/skills/tree/main/skills/pdf" autocomplete="off"></div>' +
+      '<div class="fld"><label>仓库内子路径（技能就在仓库根目录时留空）</label>' +
+      '<input id="insPath" placeholder="如 skills/pdf" autocomplete="off"></div>' +
+      '<div class="fld"><label>分支或标签（默认 main，可留空）</label>' +
+      '<input id="insRef" placeholder="main" autocomplete="off"></div>' +
+      '<button class="btn-sm primary" id="insGo">开始安装</button>' +
+      '<div class="tip" style="margin-top:9px">支持 <code>owner/repo</code>、<code>owner/repo/子路径@分支</code> 和完整链接。' +
+      '仓库里有多个 SKILL.md 时会提示你用子路径指定。</div>';
+  } else if (tab === 'zip') {
+    h += '<div class="fld"><label>选择 zip 文件</label><input type="file" id="insZip" accept=".zip"></div>' +
+      '<button class="btn-sm primary" id="insGo">上传并安装</button>' +
+      '<div class="tip" style="margin-top:9px">zip 里需要有 SKILL.md，可以在子目录中；有多个技能时先解压选一个再传。</div>';
+  } else if (tab === 'local') {
+    h += '<div class="fld"><label>本机路径</label>' +
+      '<input id="insLocal" placeholder="C:\\我的技能\\pdf 或 C:\\我的技能\\周报.md" autocomplete="off"></div>' +
+      '<button class="btn-sm primary" id="insGo">安装</button>' +
+      '<div class="tip" style="margin-top:9px">目录里要有 SKILL.md 和 scripts/；单个 .md 文件按老式「只有提示词」的技能安装。</div>';
+  }
+  h += '<div class="ins-msg" id="insMsg"></div>';
+  box.innerHTML = h;
+
+  const msg = $('#insMsg');
+  const say = (t, cls) => { msg.textContent = t; msg.className = 'ins-msg' + (cls ? ' ' + cls : ''); };
+  box.querySelectorAll('[data-tab]').forEach(b => {
+    b.onclick = () => {
+      if (b.dataset.tab === 'none') { state.skillInstall = null; renderSkillBody(); return; }
+      state.skillInstall = b.dataset.tab;
+      renderSkillBody();
+    };
+  });
+
+  const go = $('#insGo');
+  if (tab === 'gh') {
+    go.onclick = async () => {
+      const source = $('#insSrc').value.trim();
+      if (!source) return say('先填仓库地址', 'err');
+      say('正在下载并解压…');
+      go.disabled = true;
+      try {
+        const r = await fetch('/api/skills/install', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            source,
+            path: $('#insPath').value.trim(),
+            ref: $('#insRef').value.trim(),
+          }),
+        });
+        const d = await r.json();
+        if (!r.ok || d.error) return say('✗ ' + (d.error || r.status), 'err');
+        afterInstall(d, say);
+      } catch (e) { say('✗ ' + (e.message || e), 'err'); }
+      finally { go.disabled = false; }
+    };
+  } else if (tab === 'zip') {
+    go.onclick = async () => {
+      const f = $('#insZip').files[0];
+      if (!f) return say('先选一个 zip 文件', 'err');
+      say('上传中…');
+      go.disabled = true;
+      try {
+        const r = await fetch('/api/skills/zip', {
+          method: 'POST',
+          headers: { 'X-Filename': encodeURIComponent(f.name) },
+          body: f,
+        });
+        const d = await r.json();
+        if (!r.ok || d.error) return say('✗ ' + (d.error || r.status), 'err');
+        afterInstall(d, say);
+      } catch (e) { say('✗ ' + (e.message || e), 'err'); }
+      finally { go.disabled = false; }
+    };
+  } else if (tab === 'local') {
+    go.onclick = async () => {
+      const local = $('#insLocal').value.trim();
+      if (!local) return say('先填路径', 'err');
+      say('正在复制…');
+      go.disabled = true;
+      try {
+        const r = await fetch('/api/skills/install', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ local }),
+        });
+        const d = await r.json();
+        if (!r.ok || d.error) return say('✗ ' + (d.error || r.status), 'err');
+        afterInstall(d, say);
+      } catch (e) { say('✗ ' + (e.message || e), 'err'); }
+      finally { go.disabled = false; }
+    };
+  }
 }
 
 function autoSkill(text) {
@@ -1472,8 +1772,9 @@ function composeMessage(text) {
   }
   const sk = state.skillManual || state.skillAuto;
   if (sk) {
+    const body = (sk.prompt || sk.content || '').trim();
     out = '【技能：' + sk.name + '】请严格按以下技能说明执行，不要跳过步骤。\n\n' +
-      sk.content.trim() + '\n\n——————\n' + (out || '按上面的技能说明处理当前任务。');
+      body + '\n\n——————\n' + (out || '按上面的技能说明处理当前任务。');
   }
   return out;
 }
@@ -1889,6 +2190,11 @@ $('#themeBtn').onclick = () => applyTheme(state.theme === 'dark' ? 'light' : 'da
 
 $('#skillBtn').onclick = openSkills;
 $('#skillClose').onclick = closeSkills;
+$('#skillInstall').onclick = () => {
+  state.skillInstall = state.skillInstall ? null : 'gh';
+  state.skillView = null;
+  renderSkillBody();
+};
 $('#skillLayer').onclick = e => { if (e.target === $('#skillLayer')) closeSkills(); };
 $('#skillSearch').addEventListener('input', e => {
   state.skillQuery = e.target.value;

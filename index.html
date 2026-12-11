@@ -172,6 +172,9 @@
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   }
   .dot{display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--ok);margin-right:5px}
+  .run-dot{flex:0 0 auto;width:7px;height:7px;border-radius:50%;background:#4c9aff;margin-right:6px;
+    animation:runPulse 1.2s ease-in-out infinite}
+  @keyframes runPulse{0%,100%{opacity:.35;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
   .dot.bad{background:var(--danger)}
 
   /* ================= 主区 ================= */
@@ -764,7 +767,7 @@ const $$ = s => [...document.querySelectorAll(s)];
 const state = {
   user: '', authMode: 'login',
   sessions: [], models: [], skills: [], folders: [], cfg: {},
-  current: null, running: false, runId: null,
+  current: null, draftId: null, draftSeq: 0, runs: {},
   filter: '', atts: [], uploading: 0,
   collapsed: {}, theme: 'light',
   skillManual: null, skillAuto: null, skillMute: '',
@@ -1022,7 +1025,7 @@ const LAST_KEY = () => 'am_last:' + (state.user || '');
 function showAuth() {
   document.body.classList.add('locked');
   $('#authLayer').hidden = false;
-  state.running = false;
+  state.runs = {};
   setTimeout(() => $('#authUser').focus(), 60);
 }
 function hideAuth() {
@@ -1069,6 +1072,7 @@ function sessItemHTML(s) {
   return '<div class="sess' + (s.id === state.current ? ' active' : '') + (s.pinned ? ' pinned' : '') +
     '" data-id="' + esc(s.id) + '" title="' + esc(s.title) + ' · ' + esc(timeLabel(s.updated)) + '">' +
     '<span class="pin-mark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M14 2l8 8-3 1-4 4-1 4-2-2-5 5-1-1 5-5-2-2 4-1 4-4z"/></svg></span>' +
+    (isRunningSid(s.id) ? '<span class="run-dot" title="正在运行"></span>' : '') +
     '<span class="sess-title">' + esc(s.title) + '</span>' +
     '<button class="sess-dots" title="更多">···</button></div>';
 }
@@ -1155,7 +1159,6 @@ $('#sessList').addEventListener('click', e => {
     return;
   }
   if (row) {
-    if (state.running) return toast('当前任务还在跑，等它结束或先点「停止」');
     selectSession(row.dataset.id);
   }
 });
@@ -1283,7 +1286,7 @@ async function renameSession(id) {
 
 async function delSession(id) {
   const s = state.sessions.find(x => x.id === id);
-  if (state.running && id === state.current) return toast('正在运行的对话不能删除');
+  if (isRunningSid(id)) return toast('这个对话正在运行，等它结束或先点「停止」');
   if (!confirm('删除「' + ((s && s.title) || '这个对话') + '」？会话文件会一起删掉。')) return;
   await apiFetch('/api/session/' + encodeURIComponent(id) + '/delete', { method: 'POST' });
   state.sessions = state.sessions.filter(x => x.id !== id);
@@ -1936,6 +1939,7 @@ async function boot() {
 
 async function selectSession(id, silent) {
   state.current = id;
+  state.draftId = null;
   closeDrawer();
   try { localStorage.setItem(LAST_KEY(), id); } catch (e) {}
   renderSessions();
@@ -1943,12 +1947,18 @@ async function selectSession(id, silent) {
   $('#headTitle').textContent = (s && s.title) || '对话';
   const data = await (await apiFetch('/api/session/' + encodeURIComponent(id))).json();
   const msgs = data.messages || [];
+  unmountRuns();
   $('#inner').innerHTML = '';
-  if (!msgs.length) { emptyState(); return; }
-  for (const m of msgs) {
-    if (m.role === 'user') addUserMsg(m.content);
-    else addAssistantMsg({ content: m.content });
+  if (msgs.length) {
+    for (const m of msgs) {
+      if (m.role === 'user') addUserMsg(m.content);
+      else addAssistantMsg({ content: m.content });
+    }
   }
+  state.atts = []; renderAttach(); syncSend();
+  const live = runOf(id);
+  if (live) mountRun(live);
+  else if (!msgs.length) emptyState();
   const sel = $('#modelSel');
   if (s && s.model && [...sel.options].some(o => o.value === s.model)) sel.value = s.model;
   $('#wsLabel').textContent = (s && s.workspace) || state.cfg.workspace || '';
@@ -1960,9 +1970,10 @@ async function selectSession(id, silent) {
 }
 
 function newChat() {
-  if (state.running) return toast('当前任务还在跑，先点「停止」');
   closeDrawer();
+  unmountRuns();
   state.current = null;
+  state.draftId = 'draft:' + (++state.draftSeq);
   state.atts = [];
   state.skillManual = null;
   state.skillAuto = null;
@@ -1973,70 +1984,194 @@ function newChat() {
   $('#inner').innerHTML = '';
   emptyState();
   renderSessions();
+  syncSend();
   $('#modelSel').value = state.cfg.model || (state.models[0] || '');
   $('#wsLabel').textContent = state.cfg.workspace || '';
   $('#input').focus();
 }
 
-/* ================= 发送 ================= */
+/* ================= 运行状态（按会话并行） ================= */
+function viewKey() { return state.current || state.draftId || '_new'; }
+function runOf(key) { return state.runs[key] || null; }
+function runOfView() { return state.runs[viewKey()] || null; }
+function isRunningSid(sid) { return !!(sid && state.runs[sid]); }
+function anyRunning() { return Object.keys(state.runs).length > 0; }
+function onRunView(run) { return !!run && run.viewId === viewKey(); }
+
 function syncSend() {
   const typed = $('#input').value.trim().length > 0;
   const ready = state.atts.some(a => !a.uploading);
   const busy = state.atts.some(a => a.uploading);
-  $('#sendBtn').disabled = (!typed && !ready) || busy || state.running;
+  const running = !!state.runs[viewKey()];
+  $('#sendBtn').disabled = (!typed && !ready) || busy || running;
+  $('#sendBtn').title = running ? '当前对话正在运行：可切到其它对话继续发消息' : '';
 }
+
+function chipHTML(c) {
+  return '<span class="chip' + (c.done ? ' done' : '') + (c.err ? ' err' : '') + '" title="' + esc(c.title || '') + '">' +
+    '<span class="nm">' + esc(c.name) + '</span><span>' + esc(c.sub || '') + '</span></span>';
+}
+
+function paintRun(run) {
+  if (!run.holder) return;
+  run.stext.textContent = run.status || '正在执行…';
+  run.chipsBox.innerHTML = run.chips.map(chipHTML).join('');
+  run.livePre.textContent = run.logs.slice(-400).join('\n');
+  const sum = run.details.querySelector('summary');
+  if (sum) sum.textContent = '执行日志' + (run.logs.length ? '（' + run.logs.length + ' 行）' : '');
+  run.details.open = !!run.logOpen;
+}
+
+/* 把某个正在跑的会话挂到主区域（切走再切回也能接着看） */
+function mountRun(run) {
+  if (!run || run.done || !onRunView(run)) return;
+  const holder = document.createElement('div');
+  holder.className = 'msg assistant';
+  holder.innerHTML = avatarOf('assistant') + '<div class="body"><div class="bubble">' +
+    '<div class="status"><span class="spin"></span><span class="stext"></span>' +
+    '<button class="stop">停止</button></div>' +
+    '<div class="chips"></div>' +
+    '<div class="answer"></div>' +
+    '<details class="log"><summary>执行日志</summary><pre></pre></details>' +
+    '</div></div>';
+  $('#inner').appendChild(holder);
+  run.holder = holder;
+  run.stext = holder.querySelector('.stext');
+  run.chipsBox = holder.querySelector('.chips');
+  run.livePre = holder.querySelector('pre');
+  run.answerBox = holder.querySelector('.answer');
+  run.details = holder.querySelector('details.log');
+  holder.querySelector('.stop').onclick = () => cancelRun(run);
+  paintRun(run);
+  scrollBottom(true);
+}
+
+/* 主区域被重绘时解绑所有 DOM 引用（运行数据仍留在 state.runs 里） */
+function unmountRuns() {
+  for (const run of Object.values(state.runs)) {
+    run.holder = null; run.stext = null; run.chipsBox = null;
+    run.livePre = null; run.answerBox = null; run.details = null;
+  }
+}
+
+setInterval(() => {
+  for (const run of Object.values(state.runs)) {
+    if (run.done || !run.stext || run.phase !== 'boot') continue;
+    run.stext.textContent = '正在启动本地模型… ' + Math.round((Date.now() - run.startedAt) / 1000) + 's';
+  }
+}, 1000);
 
 async function send() {
   const input = $('#input');
   const typed = input.value.trim();
   const hasAtt = state.atts.some(a => !a.uploading);
-  if ((!typed && !hasAtt) || state.running) return;
+  if (!typed && !hasAtt) return;
   if (state.atts.some(a => a.uploading)) return toast('附件还在上传，稍等');
+  if (state.runs[viewKey()]) return toast('这个对话正在运行，等它结束或先点「停止」');
 
   const text = composeMessage(typed);
   const model = $('#modelSel').value || state.cfg.model;
   const autoApprove = $('#autoApprove').checked;
+
+  const key = viewKey();
+  const run = {
+    key: key, viewId: key, sessionId: state.current || null, startedAt: Date.now(),
+    status: '正在启动本地模型…', phase: 'boot', logs: [], chips: [],
+    runId: null, done: false, logOpen: true,
+    holder: null, stext: null, chipsBox: null, livePre: null, answerBox: null, details: null
+  };
+  state.runs[key] = run;
 
   if ($('#inner').querySelector('.empty')) $('#inner').innerHTML = '';
   addUserMsg(text);
   input.value = ''; input.style.height = 'auto'; syncSend();
   state.skillManual = null; state.skillAuto = null; state.skillMute = '';
   renderSkillBar();
+  mountRun(run);
+  renderSessions();
   scrollBottom(true);
 
-  const holder = document.createElement('div');
-  holder.className = 'msg assistant';
-  holder.innerHTML = avatarOf('assistant') + '<div class="body"><div class="bubble">' +
-    '<div class="status"><span class="spin"></span><span class="stext">正在启动本地模型…</span>' +
-    '<button class="stop">停止</button></div>' +
-    '<div class="chips"></div>' +
-    '<div class="answer"></div>' +
-    '<details class="log" open><summary>执行日志</summary><pre></pre></details>' +
-    '</div></div>';
-  $('#inner').appendChild(holder);
-  const stext = holder.querySelector('.stext');
-  const livePre = holder.querySelector('pre');
-  const chipsBox = holder.querySelector('.chips');
-  const answerBox = holder.querySelector('.answer');
-  let logLines = 0;
-  const startedAt = Date.now();
-  const ticker = setInterval(() => {
-    const s = Math.round((Date.now() - startedAt) / 1000);
-    if (!holder.dataset.done) stext.textContent = '正在执行… ' + s + 's';
-  }, 1000);
+  const setStatus = t => {
+    run.status = t; run.phase = 'live';
+    if (onRunView(run) && run.stext) run.stext.textContent = t;
+  };
+  const repaint = () => {
+    if (onRunView(run) && run.holder) {
+      run.chipsBox.innerHTML = run.chips.map(chipHTML).join('');
+      run.livePre.textContent = run.logs.slice(-400).join('\n');
+    }
+  };
 
-  state.running = true; syncSend();
-  holder.querySelector('.stop').onclick = () => cancelRun();
+  const finishOk = async ev => {
+    if (run.done) return;
+    run.done = true;
+    const wasView = onRunView(run) && !!run.holder;
+    if (wasView) {
+      const holder = run.holder;
+      holder.dataset.done = '1';
+      const stat = holder.querySelector('.status');
+      if (stat) stat.remove();
+      run.details.querySelector('summary').textContent = '执行日志（' + run.logs.length + ' 行）';
+      run.details.open = false;
+      run.answerBox.innerHTML = renderMD((ev.reply || '').trim() || '（没有返回内容）');
 
-  const fail = msg => {
-    clearInterval(ticker);
-    state.running = false; state.runId = null; syncSend();
-    holder.dataset.done = '1';
-    stext.textContent = '出错了';
-    const sp = holder.querySelector('.spin'); if (sp) sp.style.display = 'none';
-    const stp = holder.querySelector('.stop'); if (stp) stp.style.display = 'none';
-    answerBox.innerHTML = '<p style="color:var(--danger)">' + esc(msg) + '</p>';
-    scrollBottom();
+      const p = [];
+      if (ev.iterations) p.push(ev.iterations + ' 轮');
+      if (ev.usage && ev.usage.total_tokens) p.push(ev.usage.total_tokens.toLocaleString() + ' tokens');
+      if (ev.elapsed) p.push(ev.elapsed + 's');
+      const foot = document.createElement('div');
+      foot.className = 'msg-foot';
+      foot.innerHTML = (p.length ? '<span class="stats">' + p.join(' · ') + '</span>' : '') +
+        '<div class="msg-acts"><button class="act" data-copy-msg>复制</button></div>';
+      holder.querySelector('.body').appendChild(foot);
+
+      const chips = [...run.chipsBox.querySelectorAll('.chip')];
+      (ev.tools || []).forEach((t, k) => {
+        if (chips[k] && (t.error === true || t.ok === false)) chips[k].classList.add('err');
+      });
+    }
+    delete state.runs[key];
+    // 新对话的 sessionId 由后端在下发结果时才分配
+    if (ev.session && ev.session !== run.sessionId) {
+      run.sessionId = ev.session;
+      if (wasView) {
+        state.current = ev.session;
+        state.draftId = null;
+        try { localStorage.setItem(LAST_KEY(), ev.session); } catch (e) {}
+      }
+    }
+    await refreshSessions();
+    if (wasView) {
+      const s = state.sessions.find(x => x.id === run.sessionId);
+      if (s) $('#headTitle').textContent = s.title;
+      scrollBottom();
+      if (ev.code === 130) toast('已中断');
+      else if (ev.code && ev.code !== 0) toast('运行结束，退出码 ' + ev.code + '（可能工具被拒或模型卡住）');
+    } else {
+      const s = state.sessions.find(x => x.id === run.sessionId);
+      toast('后台对话已完成：' + ((s && s.title) || '打开左侧列表查看'), 3600);
+    }
+    syncSend(); renderSessions();
+  };
+
+  const finishErr = msg => {
+    if (run.done) return;
+    run.done = true;
+    const wasView = onRunView(run) && !!run.holder;
+    delete state.runs[key];
+    if (wasView) {
+      const holder = run.holder;
+      holder.dataset.done = '1';
+      run.status = '出错了';
+      run.stext.textContent = '出错了';
+      const sp = holder.querySelector('.spin'); if (sp) sp.style.display = 'none';
+      const stp = holder.querySelector('.stop'); if (stp) stp.style.display = 'none';
+      run.answerBox.innerHTML = '<p style="color:var(--danger)">' + esc(msg) + '</p>';
+      scrollBottom();
+    } else {
+      toast('后台对话出错：' + msg, 3600);
+    }
+    syncSend(); renderSessions();
   };
 
   try {
@@ -2044,7 +2179,7 @@ async function send() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        sessionId: state.current || null,
+        sessionId: run.sessionId,
         message: text, model, autoApprove,
         workspace: state.cfg.workspace
       })
@@ -2054,7 +2189,7 @@ async function send() {
       try { const e = await res.json(); if (e && e.error) msg = e.error; } catch (e) {}
       throw new Error(msg);
     }
-    state.atts = []; renderAttach();
+    if (onRunView(run)) { state.atts = []; renderAttach(); }
 
     const reader = res.body.getReader();
     const dec = new TextDecoder();
@@ -2071,83 +2206,50 @@ async function send() {
         let ev; try { ev = JSON.parse(line.slice(6)); } catch (e) { continue; }
 
         if (ev.type === 'start') {
-          state.runId = ev.runId;
-          stext.textContent = '模型已启动，思考中…';
+          run.runId = ev.runId;
+          setStatus('模型已启动，思考中…');
         } else if (ev.type === 'log') {
-          logLines++;
+          run.logs.push(ev.text);
+          if (run.logs.length > 600) run.logs.splice(0, run.logs.length - 500);
           if (ev.kind === 'tool') {
-            const chip = document.createElement('span');
-            chip.className = 'chip';
-            chip.title = ev.text;
-            chip.innerHTML = '<span class="nm">' + esc(ev.name) + '</span>' +
-              '<span>' + esc((ev.text || '').replace(/^[^\s]+\s*/, '').slice(0, 44)) + '</span>';
-            chipsBox.appendChild(chip);
-            stext.textContent = '调用工具 ' + ev.name + ' …';
-            scrollBottom();
+            run.chips.push({
+              name: ev.name,
+              sub: (ev.text || '').replace(/^[^\s]+\s*/, '').slice(0, 44),
+              title: ev.text || '', done: false, err: false
+            });
+            setStatus('调用工具 ' + ev.name + ' …');
+            repaint();
+            if (onRunView(run)) scrollBottom();
           } else if (ev.kind === 'text') {
-            stext.textContent = '生成回答中…';
+            setStatus('生成回答中…');
           } else if (ev.kind === 'toolres') {
-            const last = chipsBox.lastElementChild;
-            if (last) last.classList.add('done');
+            const last = run.chips[run.chips.length - 1];
+            if (last) last.done = true;
+            repaint();
           }
-          livePre.textContent += ev.text + '\n';
-          if (logLines > 500) livePre.textContent = livePre.textContent.split('\n').slice(-400).join('\n');
-          if (logLines <= 12) scrollBottom();
+          if (onRunView(run) && run.livePre) {
+            run.livePre.textContent = run.logs.slice(-400).join('\n');
+            if (run.logs.length <= 12) scrollBottom();
+          }
         } else if (ev.type === 'done') {
-          clearInterval(ticker);
-          state.running = false; state.runId = null; syncSend();
-          holder.dataset.done = '1';
-          const stat = holder.querySelector('.status');
-          if (stat) stat.remove();
-          const det = holder.querySelector('details.log');
-          det.querySelector('summary').textContent = '执行日志（' + logLines + ' 行）';
-          det.open = false;
-
-          const reply = (ev.reply || '').trim() || '（没有返回内容）';
-          answerBox.innerHTML = renderMD(reply);
-
-          const p = [];
-          if (ev.iterations) p.push(ev.iterations + ' 轮');
-          if (ev.usage && ev.usage.total_tokens) p.push(ev.usage.total_tokens.toLocaleString() + ' tokens');
-          if (ev.elapsed) p.push(ev.elapsed + 's');
-          const foot = document.createElement('div');
-          foot.className = 'msg-foot';
-          foot.innerHTML = (p.length ? '<span class="stats">' + p.join(' · ') + '</span>' : '') +
-            '<div class="msg-acts"><button class="act" data-copy-msg>复制</button></div>';
-          holder.querySelector('.body').appendChild(foot);
-
-          const chips = [...chipsBox.querySelectorAll('.chip')];
-          (ev.tools || []).forEach((t, k) => {
-            if (chips[k] && (t.error === true || t.ok === false)) chips[k].classList.add('err');
-          });
-
-          if (ev.session && ev.session !== state.current) {
-            state.current = ev.session;
-            try { localStorage.setItem(LAST_KEY(), ev.session); } catch (e) {}
-            await refreshSessions();
-            const s = state.sessions.find(x => x.id === ev.session);
-            if (s) $('#headTitle').textContent = s.title;
-          } else {
-            await refreshSessions();
-          }
-          scrollBottom();
-          if (ev.code === 130) toast('已中断');
-          else if (ev.code && ev.code !== 0) toast('运行结束，退出码 ' + ev.code + '（可能工具被拒或模型卡住）');
+          await finishOk(ev);
         } else if (ev.type === 'error') {
-          fail(ev.message || '未知错误');
+          finishErr(ev.message || '未知错误');
         }
       }
     }
-    if (!holder.dataset.done) fail('连接中断，没有收到结果。后端是否还在运行？');
+    if (!run.done) finishErr('连接中断，没有收到结果。后端是否还在运行？');
   } catch (e) {
-    fail(e.message || String(e));
+    finishErr(e.message || String(e));
   }
 }
 
-async function cancelRun() {
-  if (!state.runId) return;
+async function cancelRun(run) {
+  if (!run) run = runOfView();
+  if (!run) return;
+  if (!run.runId) { toast('还在启动，等一秒再点「停止」'); return; }
   try {
-    await postJSON('/api/cancel', { runId: state.runId });
+    await postJSON('/api/cancel', { runId: run.runId });
     toast('已请求停止');
   } catch (e) { toast('停止失败：' + e.message); }
 }
@@ -2408,7 +2510,7 @@ $('#authBtn').onclick = submitAuth;
   });
 });
 $('#logoutBtn').onclick = () => {
-  if (state.running && !confirm('当前任务还在跑，退出会中断它。确定退出？')) return;
+  if (anyRunning() && !confirm('还有对话在运行，退出会中断它们。确定退出？')) return;
   logout();
 };
 $('#pwBtn').onclick = openPw;

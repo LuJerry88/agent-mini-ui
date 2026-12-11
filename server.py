@@ -39,6 +39,7 @@ REPORT_DIR = DATA_DIR / "reports"
 META_FILE = DATA_DIR / "meta.json"
 USERS_FILE = DATA_DIR / "users.json"
 OWNERS_FILE = DATA_DIR / "owners.json"
+FOLDERS_FILE = DATA_DIR / "folders.json"
 SECRET_FILE = DATA_DIR / "secret.key"
 
 TOKEN_TTL = 30 * 24 * 3600          # 登录有效期 30 天
@@ -69,7 +70,7 @@ UPLOAD_MAX = 100 * 1024 * 1024
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 RUNS = {}  # run_id -> (Popen, 用户名)
 
 
@@ -111,6 +112,74 @@ def save_owners(owners):
 
 def owner_of(sid):
     return load_owners().get(sid)
+
+
+# --------------------------------------------------------------------------- #
+# 侧边栏分组（文件夹）
+# --------------------------------------------------------------------------- #
+def load_folders():
+    d = _read_json(FOLDERS_FILE, [])
+    if not isinstance(d, list):
+        return []
+    out = []
+    for x in d:
+        name = str(x or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def save_folders(items):
+    with _lock:
+        _write_json(FOLDERS_FILE, list(items))
+
+
+def folder_op(body):
+    """新建 / 重命名 / 删除分组；改名和删除会同步更新会话的 folder 字段。"""
+    op = (body.get("op") or "").strip()
+    name = (body.get("name") or "").strip()[:40]
+    items = load_folders()
+
+    if op == "add":
+        if not name:
+            return {"error": "分组名不能为空"}
+        if name in items:
+            return {"ok": True, "folders": items}
+        items.append(name)
+        save_folders(items)
+        return {"ok": True, "folders": items}
+
+    if op == "rename":
+        to = (body.get("to") or "").strip()[:40]
+        if name not in items:
+            return {"error": "分组不存在"}
+        if not to:
+            return {"error": "新名字不能为空"}
+        if to != name and to in items:
+            return {"error": "已经有同名分组"}
+        items[items.index(name)] = to
+        save_folders(items)
+        with _lock:
+            meta = load_meta()
+            for item in meta.values():
+                if (item or {}).get("folder") == name:
+                    item["folder"] = to
+            save_meta(meta)
+        return {"ok": True, "folders": items}
+
+    if op == "del":
+        if name in items:
+            items.remove(name)
+            save_folders(items)
+        with _lock:
+            meta = load_meta()
+            for item in meta.values():
+                if (item or {}).get("folder") == name:
+                    item.pop("folder", None)
+            save_meta(meta)
+        return {"ok": True, "folders": items}
+
+    return {"error": "未知操作"}
 
 
 def set_owner(sid, user):
@@ -277,6 +346,7 @@ def list_sessions(user):
             "model": m.get("model") or cfg["model"],
             "workspace": m.get("workspace") or cfg["workspace"],
             "pinned": bool(m.get("pinned")),
+            "folder": m.get("folder") or "",
         })
     out.sort(key=lambda x: (str(x["updated"])), reverse=True)
     return out
@@ -330,7 +400,8 @@ def list_skills():
     out = []
     if not d.is_dir():
         return out
-    for p in sorted(d.glob("*.md")):
+    files = sorted(d.glob("*.md")) + sorted(d.glob("*/SKILL.md"))
+    for p in files:
         try:
             txt = p.read_text("utf-8", errors="replace")
         except OSError:
@@ -343,8 +414,11 @@ def list_skills():
                 break
         raw_kw = front.get("keywords", "") or front.get("触发词", "")
         kws = [w.strip() for w in re.split(r"[,，、;；]", raw_kw) if w.strip()]
+        name = front.get("name") or (p.parent.name if p.name.upper() == "SKILL.MD" else p.stem)
+        if name.strip().lower() in ("skill", "readme", "index", "skills"):
+            name = desc[:24].strip() or p.stem
         out.append({
-            "name": p.stem,
+            "name": name,
             "file": f"skills/{p.name}",
             "desc": desc[:90],
             "chars": len(body),
@@ -504,6 +578,7 @@ class Handler(BaseHTTPRequestHandler):
             "modelError": err,
             "sessions": sess,
             "skills": list_skills(),
+            "folders": load_folders(),
             "exe": agent_mini_exe(),
             "python": sys.version.split()[0],
         })
@@ -638,6 +713,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/skills":
             return self._json(list_skills())
+
+        if p == "/api/folders":
+            return self._json(folder_op(body))
 
         return self._json({"error": "not found"}, 404)
 

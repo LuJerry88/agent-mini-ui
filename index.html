@@ -695,6 +695,7 @@
 
 <div class="side-mask" id="sideMask"></div>
 <div class="menu-pop" id="menuPop" hidden></div>
+<div class="menu-pop" id="subPop" hidden></div>
 <div class="toast" id="toast"></div>
 
 <!-- 技能库 -->
@@ -767,7 +768,7 @@ const $$ = s => [...document.querySelectorAll(s)];
 const state = {
   user: '', authMode: 'login',
   sessions: [], models: [], skills: [], folders: [], cfg: {},
-  current: null, draftId: null, draftSeq: 0, runs: {},
+  current: null, draftId: null, draftSeq: 0, runs: {}, pendingFolder: null,
   filter: '', atts: [], uploading: 0,
   collapsed: {}, theme: 'light',
   skillManual: null, skillAuto: null, skillMute: '',
@@ -1164,9 +1165,13 @@ $('#sessList').addEventListener('click', e => {
 });
 
 /* ---- 弹出菜单 ---- */
-function closeMenu() { $('#menuPop').hidden = true; }
-function openMenu(x, y, items) {
-  const pop = $('#menuPop');
+function closeMenu() {
+  $('#menuPop').hidden = true;
+  $('#subPop').hidden = true;
+}
+
+/* 把 items 渲染到指定浮层并绑定点击；keep 的项不关菜单（用于展开二级菜单） */
+function fillMenu(pop, items, x, y, onPick) {
   pop.innerHTML = items.map((it, i) => it.sep
     ? '<div class="menu-sep"></div>'
     : '<button class="mi' + (it.danger ? ' danger' : '') + '" data-i="' + i + '">' +
@@ -1174,17 +1179,35 @@ function openMenu(x, y, items) {
   ).join('');
   pop.hidden = false;
   const w = pop.offsetWidth, h = pop.offsetHeight;
-  pop.style.left = Math.min(x, window.innerWidth - w - 8) + 'px';
-  pop.style.top = Math.min(y, window.innerHeight - h - 8) + 'px';
+  const x2 = Math.max(8, Math.min(x, window.innerWidth - w - 8));
+  const y2 = Math.max(8, Math.min(y, window.innerHeight - h - 8));
+  pop.style.left = x2 + 'px';
+  pop.style.top = y2 + 'px';
   pop.onclick = ev => {
+    ev.stopPropagation();          // 避免被 document 上的“点外面关菜单”误判
     const b = ev.target.closest('.mi');
     if (!b) return;
     const it = items[+b.dataset.i];
     if (!it || it.sep) return;
-    if (it.keep) { it.run(); return; }
+    if (it.keep) { onPick(it, x2, y2, b); return; }
     closeMenu();
     if (it.run) it.run();
   };
+  return { x: x2, y: y2, w: w, h: h };
+}
+
+function openMenu(x, y, items, onSub) {
+  closeMenu();
+  fillMenu($('#menuPop'), items, x, y, (it, x2, y2, btn) => {
+    if (!it.run) return;
+    if (onSub) onSub(it, x2, y2, btn);
+    else it.run();
+  });
+}
+
+/* 二级菜单：贴着父菜单展开，父菜单保持可见 */
+function openSubMenu(x, y, items) {
+  fillMenu($('#subPop'), items, x, y, it => { if (it.run) it.run(); });
 }
 
 function openSessMenu(id, anchor) {
@@ -1194,11 +1217,15 @@ function openSessMenu(id, anchor) {
   const items = [
     { label: '重命名', run: () => renameSession(id) },
     { label: s.pinned ? '取消置顶' : '置顶对话', run: () => togglePin(id) },
-    { label: '移动到分组', more: true, keep: true, run: () => openMoveMenu(id, r.right, r.top) },
+    { label: '移动到分组', more: true, keep: true, run: () => {} },
     { sep: true },
     { label: '删除对话', danger: true, run: () => delSession(id) }
   ];
-  openMenu(r.right - 160, r.bottom + 4, items);
+  openMenu(r.right - 160, r.bottom + 4, items, (it, px, py, btn) => {
+    const pr = $('#menuPop').getBoundingClientRect();
+    const br = btn ? btn.getBoundingClientRect() : pr;
+    openMoveMenu(id, pr.right + 2, Math.min(br.top - 6, window.innerHeight - 220));
+  });
 }
 
 function openMoveMenu(id, x, y) {
@@ -1211,16 +1238,18 @@ function openMoveMenu(id, x, y) {
   items.push({ label: '新建分组…', run: async () => {
     const name = await askText('新建分组', '', '比如：工作、学习');
     if (!name) return;
-    await createFolder(name);
+    if (!(await createFolder(name))) return;
     await moveToFolder(id, name);
   }});
   if (s.folder) items.push({ label: '移出分组', run: () => moveToFolder(id, '') });
-  openMenu(x, y, items);
+  openSubMenu(x, y, items);
 }
 
 function openFolderMenu(name, anchor) {
   const r = anchor.getBoundingClientRect();
   openMenu(r.left, r.bottom + 4, [
+    { label: '在此分组新建对话', run: () => newChatInFolder(name) },
+    { sep: true },
     { label: '重命名分组', run: async () => {
       const to = await askText('重命名分组', name, '');
       if (!to || to === name) return;
@@ -1249,6 +1278,14 @@ async function createFolder(name) {
   state.folders = d.folders || [];
   renderSessions();
   return true;
+}
+
+/* 在某个分组里开新对话：先开草稿会话，等后端分配 sessionId 时再写 folder */
+function newChatInFolder(name) {
+  newChat();
+  state.pendingFolder = name;
+  $('#headTitle').textContent = '新对话 · ' + name;
+  toast('这个新对话会放进「' + name + '」', 3200);
 }
 
 async function moveToFolder(id, folder) {
@@ -1974,6 +2011,7 @@ function newChat() {
   unmountRuns();
   state.current = null;
   state.draftId = 'draft:' + (++state.draftSeq);
+  state.pendingFolder = null;
   state.atts = [];
   state.skillManual = null;
   state.skillAuto = null;
@@ -2078,9 +2116,11 @@ async function send() {
     key: key, viewId: key, sessionId: state.current || null, startedAt: Date.now(),
     status: '正在启动本地模型…', phase: 'boot', logs: [], chips: [],
     runId: null, done: false, logOpen: true,
+    folder: state.current ? null : state.pendingFolder,
     holder: null, stext: null, chipsBox: null, livePre: null, answerBox: null, details: null
   };
   state.runs[key] = run;
+  state.pendingFolder = null;
 
   if ($('#inner').querySelector('.empty')) $('#inner').innerHTML = '';
   addUserMsg(text);
@@ -2139,6 +2179,10 @@ async function send() {
         state.draftId = null;
         try { localStorage.setItem(LAST_KEY(), ev.session); } catch (e) {}
       }
+    }
+    // 从「分组里新建对话」进来的，落库后补上分组归属
+    if (run.folder && ev.session) {
+      try { await postJSON('/api/meta', { id: ev.session, patch: { folder: run.folder } }); } catch (e) {}
     }
     await refreshSessions();
     if (wasView) {
@@ -2395,7 +2439,10 @@ $('#stream').addEventListener('scroll', () => {
 $('#jumpBtn').onclick = () => scrollBottom(true);
 
 document.addEventListener('click', e => {
-  if (!e.target.closest('#menuPop') && !e.target.closest('.sess-dots') && !e.target.closest('.fmore')) closeMenu();
+  if (!e.target.isConnected) return;        // 菜单项点击后可能已被重绘，不当作“点了外面”
+  if (e.target.closest('#menuPop') || e.target.closest('#subPop') ||
+      e.target.closest('.sess-dots') || e.target.closest('.fmore')) return;
+  closeMenu();
 });
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {

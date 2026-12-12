@@ -15,13 +15,16 @@ if not defined PY (
 )
 if not defined PY goto nopython
 
-set "ARGS="
+rem 默认开启局域网（手机/iPad 同 WiFi 可访问）；只想本机用就加参数 --local
+set "ARGS=--lan"
+if /I "%~1"=="--local" set "ARGS="
+if /I "%~2"=="--local" set "ARGS="
 if /I "%~1"=="--lan" set "ARGS=--lan"
 if /I "%~2"=="--lan" set "ARGS=--lan"
 
 echo.
 echo   Starting Agent Mini UI ...
-if defined ARGS echo   LAN mode: phones and tablets on the same WiFi can connect.
+if defined ARGS (echo   Mode: LAN - phones and tablets on the same WiFi can connect.) else (echo   Mode: local only - 127.0.0.1)
 echo   Close this window to stop the server.
 echo.
 "%PY%" server.py %ARGS%

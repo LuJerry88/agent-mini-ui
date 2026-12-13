@@ -196,9 +196,10 @@ def _create_session(token, timeout=30):
     status, raw = _post("/api/v0/chat_session/create", {"character_id": None},
                         token, timeout=timeout)
     data = _json_or_raise(status, raw, "创建会话")
-    sid = ((data.get("data") or {}).get("biz_data") or {}).get("id")
+    biz = (data.get("data") or {}).get("biz_data") or {}
+    sid = (biz.get("chat_session") or {}).get("id") or biz.get("id")
     if not sid:
-        raise DsError("创建会话没拿到 id")
+        raise DsError("创建会话没拿到 id：%s" % json.dumps(biz, ensure_ascii=False)[:160])
     return sid
 
 
@@ -232,18 +233,21 @@ def _norm_results(items):
         title = it.get("title") or it.get("name") or url
         if not url:
             continue
+        date = it.get("date") or it.get("published_at") or ""
+        if isinstance(date, (int, float)) and date > 0:
+            date = time.strftime("%Y-%m-%d", time.localtime(date))
         out.append({
             "title": title,
             "url": url,
             "snippet": (it.get("snippet") or it.get("summary") or it.get("content") or "")[:300],
             "site": it.get("site_name") or it.get("site") or "",
-            "date": it.get("date") or "",
+            "date": date,
         })
     return out
 
 
-def search(query, token=None, timeout=45, limit=8, answer=False):
-    """返回 (results, answer_text)。results: [{title,url,snippet,site,date}]"""
+def _complete(prompt, token=None, search_enabled=True, timeout=45, limit=8):
+    """跑一次网页会话，返回 (结果列表, 回答文本)。"""
     token = token or load_token()
     token = clean_token(token)
     if not token:
@@ -255,10 +259,10 @@ def search(query, token=None, timeout=45, limit=8, answer=False):
         payload = {
             "chat_session_id": sid,
             "parent_message_id": None,
-            "prompt": query,
+            "prompt": prompt,
             "ref_file_ids": [],
             "thinking_enabled": False,
-            "search_enabled": True,
+            "search_enabled": bool(search_enabled),
             "action": None,
             "preempt": False,
             "model_type": "default",
@@ -294,27 +298,57 @@ def search(query, token=None, timeout=45, limit=8, answer=False):
                     continue
                 p = d.get("p")
                 v = d.get("v")
-                if p and "search_results" in str(p):
-                    results = _norm_results(v) or results
-                    continue
-                if isinstance(v, dict):
-                    rr = v.get("response") or {}
-                    if rr.get("search_results"):
-                        results = _norm_results(rr["search_results"]) or results
+                # 首次快照：{"response": {..., "fragments":[{type:SEARCH, results:[...]}]}}
+                if isinstance(v, dict) and isinstance(v.get("response"), dict):
+                    rr = v["response"]
                     for frag in (rr.get("fragments") or []):
                         if isinstance(frag, dict):
-                            cur_type = frag.get("type", cur_type)
-                            if cur_type != "THINK":
-                                text += frag.get("content") or ""
+                            if frag.get("type") == "SEARCH" and frag.get("results"):
+                                results = _norm_results(frag["results"]) or results
+                            elif frag.get("type") != "THINK" and frag.get("content"):
+                                text += frag["content"]
                     continue
+                # 补丁：response/fragments/-1 -> [{"p":"results","v":[...]}, ...]
+                if p == "response/fragments/-1" and isinstance(v, list):
+                    for it in v:
+                        if isinstance(it, dict) and it.get("p") == "results":
+                            results = _norm_results(it.get("v")) or results
+                    continue
+                # 终态：response -> [{"p":"fragments","v":[...]}]
+                if p == "response" and isinstance(v, list):
+                    for it in v:
+                        if not isinstance(it, dict) or it.get("p") != "fragments":
+                            continue
+                        for frag in (it.get("v") or []):
+                            if not isinstance(frag, dict):
+                                continue
+                            if frag.get("type") == "SEARCH" and frag.get("results"):
+                                results = _norm_results(frag["results"]) or results
+                            elif frag.get("type") == "RESPONSE" and frag.get("content"):
+                                text = frag["content"]
+                    continue
+                # 正文增量：p 为空、v 是字符串
                 if isinstance(v, str):
-                    if p == "response/status":
-                        continue
-                    if cur_type != "THINK" and (not p or "fragments" in str(p)):
+                    if p in (None, "response/content"):
                         text += v
         return results[:limit], text.strip()
     finally:
         _delete_session(token, sid)
+
+
+def search(query, token=None, timeout=45, limit=8):
+    """联网搜：返回 (结果列表, 附带的回答文本)。"""
+    return _complete(query, token=token, search_enabled=True,
+                     timeout=timeout, limit=limit)
+
+
+def ask(prompt, token=None, timeout=90):
+    """纯问答：不联网，直接用网页模型回答，返回文本。"""
+    _res, text = _complete(prompt, token=token, search_enabled=False,
+                           timeout=timeout, limit=0)
+    if not text:
+        raise DsError("DeepSeek 没返回内容")
+    return text
 
 
 if __name__ == "__main__":

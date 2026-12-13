@@ -56,6 +56,8 @@ HOME = Path.home()
 AM_HOME = HOME / ".agent-mini"
 SESS_DIR = AM_HOME / "sessions"
 CONFIG_FILE = AM_HOME / "config.json"
+DS_MODEL = "deepseek-web"   # 走 DeepSeek 网页账号的“纯问答”模型，由本进程代理成 OpenAI 接口
+PORT = 8765
 
 def _store_python_exe():
     """Store 版 Python 装的 agent-mini 不在 PATH 上，按包目录扫一遍。"""
@@ -1039,6 +1041,27 @@ def agent_mini_exe():
     if exe:
         return exe
     return _store_python_exe()
+
+
+def ensure_ds_provider():
+    """让 agent-mini 认识 provider=local + deepseek-web：指向本进程的 /v1 代理。"""
+    cfg = {}
+    if CONFIG_FILE.exists():
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text("utf-8"))
+        except Exception:
+            cfg = {}
+    provs = cfg.setdefault("providers", {})
+    cur = provs.get("local") or {}
+    want_url = "http://127.0.0.1:%d/v1" % PORT
+    if cur.get("baseUrl") == want_url and cur.get("model") == DS_MODEL:
+        return False
+    cur.update({"baseUrl": want_url, "apiKey": "local", "model": DS_MODEL,
+                "reasoningEffort": None})
+    provs["local"] = cur
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
+    return True
 
 
 # --------------------------------------------------------------------------- #
@@ -2123,18 +2146,24 @@ def run_skill_script(name, script, args="", timeout=None):
 def list_models():
     cfg = read_config()
     base = (cfg["baseUrl"] or "").rstrip("/")
-    if not base:
-        return [], "配置文件里没有 baseUrl"
+    names, err = [], None
+    if base:
+        try:
+            with urlopen(base + "/api/tags", timeout=3) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            names = [m.get("name") for m in data.get("models", []) if m.get("name")]
+            names.sort()
+        except URLError as e:
+            err = f"连不上 {base}：{e.reason}"
+        except Exception as e:
+            err = str(e)
     try:
-        with urlopen(base + "/api/tags", timeout=3) as r:
-            data = json.loads(r.read().decode("utf-8"))
-        names = [m.get("name") for m in data.get("models", []) if m.get("name")]
-        names.sort()
-        return names, None
-    except URLError as e:
-        return [], f"连不上 {base}：{e.reason}"
-    except Exception as e:
-        return [], str(e)
+        import dsweb
+        if dsweb.load_token():
+            names.append(DS_MODEL)
+    except Exception:
+        pass
+    return names, err
 
 
 # --------------------------------------------------------------------------- #
@@ -2230,6 +2259,9 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- GET ----------
     def do_GET(self):
         p = self.path.split("?")[0]
+        if p == "/v1/models":
+            return self._json({"object": "list", "data": [
+                {"id": DS_MODEL, "object": "model", "owned_by": "deepseek-web"}]})
         if p in ("/", "/index.html"):
             return self._file(APP_DIR / "index.html", "text/html; charset=utf-8")
         if p in ("/favicon.ico", "/icon.ico"):
@@ -2379,6 +2411,55 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({"ok": True}, headers=[self._cookie(make_token(user), TOKEN_TTL)])
 
     # ---------- POST ----------
+    def ds_proxy(self, body):
+        """把 agent-mini 的 OpenAI 请求转给 DeepSeek 网页账号，只回文本。"""
+        import dsweb
+        msgs = body.get("messages") or []
+        prompt = ""
+        for m in msgs:
+            if (m.get("role") or "") != "user":
+                continue
+            c = m.get("content")
+            if isinstance(c, list):
+                c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
+            if c:
+                prompt = c
+        if not prompt.strip():
+            return self._json({"error": "空消息"}, 400)
+        try:
+            answer = dsweb.ask(prompt, timeout=180)
+        except Exception as e:                                  # noqa: BLE001
+            answer = "（DeepSeek 网页账号出错：%s）" % e
+
+        created = int(time.time())
+        base = {"id": "ds-web-%d" % created, "object": "chat.completion.chunk",
+                "created": created, "model": DS_MODEL}
+        if not body.get("stream"):
+            payload = {"id": base["id"], "object": "chat.completion", "created": created,
+                       "model": DS_MODEL,
+                       "choices": [{"index": 0, "finish_reason": "stop",
+                                    "message": {"role": "assistant", "content": answer}}],
+                       "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
+            return self._json(payload)
+
+        chunks = [
+            dict(base, choices=[{"index": 0, "delta": {"role": "assistant", "content": answer},
+                                 "finish_reason": None}]),
+            dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+        ]
+        raw = "".join("data: %s\n\n" % json.dumps(c, ensure_ascii=False) for c in chunks)
+        raw += "data: [DONE]\n\n"
+        data = raw.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except Exception:
+            pass
+
     def do_POST(self):
         p = self.path.split("?")[0]
         if p == "/api/login":
@@ -2387,6 +2468,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.register(self._body())
         if p == "/api/logout":
             return self.logout()
+        # 本机 agent-mini 通过 provider=local 调这里，底下是 DeepSeek 网页账号
+        if p == "/v1/chat/completions":
+            return self.ds_proxy(self._body())
 
         user = self._need_auth()
         if not user:
@@ -2683,12 +2767,21 @@ class Handler(BaseHTTPRequestHandler):
         if sid and not can_see(sid, user):
             return self._json({"error": "无权访问这个对话"}, 403)
 
+        provider = cfg["provider"]
+        if model == DS_MODEL:
+            # 走本进程的 /v1 代理，底下是 DeepSeek 网页账号（只回答文本，不调工具）
+            provider = "local"
+            try:
+                ensure_ds_provider()
+            except Exception:
+                pass
+
         run_id = uuid.uuid4().hex[:12]
         report = REPORT_DIR / f"{run_id}.json"
         cmd = [exe, "chat", "-m", prompt]
         if sid:
             cmd += ["-s", sid]
-        cmd += ["--provider", cfg["provider"], "--model", model]
+        cmd += ["--provider", provider, "--model", model]
         if workspace:
             cmd += ["--workspace", workspace]
         if auto_approve:
@@ -2874,6 +2967,8 @@ def main():
         time.sleep(1.2)
         return
     port = pick_port(want)
+    global PORT
+    PORT = port
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
     try:

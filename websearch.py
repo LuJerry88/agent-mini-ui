@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import html
-import json
 import re
 import time
 import urllib.parse
@@ -146,38 +145,9 @@ def _baidu(query: str, timeout: float) -> list[dict]:
     return parse_baidu(page)
 
 
-def _deepseek(query: str, key: str, timeout: float, count: int = 8) -> list[dict]:
-    """DeepSeek 官方 Search API（自有搜索引擎，按次计费，需要 API key）。"""
-    body = json.dumps({"query": query[:128], "count": count, "need_content": False}).encode()
-    req = urllib.request.Request(
-        "https://api.deepseek.com/v1/tools/search",
-        data=body,
-        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read(2_000_000).decode("utf-8", "replace"))
-    hits = []
-    for r in data.get("results") or []:
-        hits.append({
-            "title": (r.get("title") or r.get("url") or "").strip(),
-            "url": r.get("url") or "",
-            "snippet": re.sub(r"\s+", " ", (r.get("summary") or r.get("snippet") or ""))[:200],
-        })
-    return [h for h in hits if h["url"]]
-
-
-def search(query: str, limit: int = 5, timeout: float = 8.0, key: str = "") -> tuple[str, list[dict]]:
-    """配了 DeepSeek key 就先走官方 Search API；否则中文先百度、英文先 Bing，另一家兜底。"""
+def search(query: str, limit: int = 5, timeout: float = 8.0) -> tuple[str, list[dict]]:
+    """中文问句先百度、英文先 Bing，另一家兜底；按 URL 去重后取前 limit 条。"""
     deadline = time.monotonic() + timeout
-    if key:
-        left = deadline - time.monotonic()
-        try:
-            hits = _deepseek(query, key, max(2.0, min(left, 10)), count=max(limit, 5))
-            if hits:
-                return "DeepSeek", hits[:limit]
-        except Exception:
-            pass
-
     order = ("百度", "Bing") if re.search(r"[\u4e00-\u9fff]", query) else ("Bing", "百度")
     hits: list[dict] = []
     used: list[str] = []

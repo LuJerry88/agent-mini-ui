@@ -204,6 +204,79 @@ def _ensure_dir(raw, mkdir=False):
     return "", "这个文件夹不存在：%s" % raw
 
 
+TREE_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "env", "dist",
+             "build", ".next", ".nuxt", ".idea", ".vscode", "logs", "target", "vendor"}
+
+
+def list_tree(workspace, limit=1500):
+    """给输入框的 @ 补全列出项目里的文件（相对路径）。"""
+    try:
+        root = Path(workspace).expanduser()
+    except (OSError, ValueError):
+        return [], False
+    if not root.is_dir():
+        return [], False
+    files, truncated = [], False
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames
+                       if d not in TREE_SKIP and not d.startswith(".")
+                       and not d.startswith("_backup")]
+        for fn in filenames:
+            try:
+                rel = (Path(dirpath) / fn).relative_to(root).as_posix()
+            except ValueError:
+                continue
+            files.append(rel)
+            if len(files) >= limit:
+                truncated = True
+                break
+        if truncated:
+            break
+    files.sort()
+    return files, truncated
+
+
+AT_TOKEN = re.compile(r"(?<![\w@])@([^\s@，。；：、“”‘’（）()\[\]【】<>]{1,160})")
+
+
+def expand_at_refs(message, workspace, max_files=3, max_bytes=40000):
+    """把消息里的 @相对路径 展开成文件内容，跟在这条消息后面。"""
+    try:
+        root = Path(workspace).expanduser().resolve()
+    except (OSError, ValueError):
+        return message
+    if not root.is_dir():
+        return message
+    seen, blocks = [], []
+    for m in AT_TOKEN.finditer(message):
+        rel = m.group(1).strip().strip("。,;:：、").replace("\\", "/").lstrip("/")
+        if not rel or rel in seen:
+            continue
+        try:
+            f = (root / rel).resolve()
+        except (OSError, ValueError):
+            continue
+        if f != root and root not in f.parents:
+            continue
+        if not f.is_file():
+            continue
+        try:
+            data = f.read_text("utf-8", errors="replace")
+        except OSError:
+            continue
+        if len(data) > max_bytes:
+            data = data[:max_bytes] + "\n…（文件过长，已截断）"
+        seen.append(rel)
+        lang = f.suffix.lstrip(".").lower() or "text"
+        blocks.append("### %s\n```%s\n%s\n```" % (rel, lang, data))
+        if len(seen) >= max_files:
+            break
+    if not blocks:
+        return message
+    return (message + "\n\n## 用户引用的文件（内容已读入，不用再读）\n\n"
+            + "\n\n".join(blocks))
+
+
 PICK_LOCK = threading.Lock()
 
 
@@ -1484,6 +1557,10 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/project":
             return self._json(project_op(body))
 
+        if p == "/api/tree":
+            files, truncated = list_tree(str(body.get("workspace") or "").strip())
+            return self._json({"files": files, "truncated": truncated})
+
         if p == "/api/pick-folder":
             return self._json(pick_folder_dialog())
 
@@ -1589,6 +1666,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if not message:
             return self._json({"error": "消息为空"}, 400)
+        message = expand_at_refs(message, workspace)
         if not exe:
             return self._json({"error": "找不到 agent-mini 可执行文件"}, 500)
         if sid and not can_see(sid, user):

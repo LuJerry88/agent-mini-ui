@@ -355,7 +355,23 @@
 
   /* ---------- 输入区 ---------- */
   .composer{padding:6px 24px 14px;background:linear-gradient(to top,var(--bg) 62%,transparent)}
-  .composer-in{max-width:790px;margin:0 auto}
+  .composer-in{max-width:790px;margin:0 auto;position:relative}
+  .cmd-pop{
+    position:absolute;left:0;right:0;bottom:calc(100% - 6px);z-index:40;
+    background:var(--bg);border:1px solid var(--line);border-radius:12px;
+    box-shadow:0 10px 30px rgba(16,20,34,.16);max-height:44vh;overflow:auto;padding:6px;
+  }
+  .cmd-pop[hidden]{display:none}
+  .cmd-item{
+    display:flex;gap:8px;align-items:baseline;width:100%;text-align:left;
+    padding:7px 9px;border-radius:8px;border:0;background:transparent;cursor:pointer;
+    color:var(--fg);font:inherit;font-size:13px;
+  }
+  .cmd-item.on{background:var(--bg-soft)}
+  .cmd-item b{font-weight:600;white-space:nowrap;max-width:38%;overflow:hidden;text-overflow:ellipsis}
+  .cmd-item span{opacity:.62;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+  .cmd-item i{margin-left:auto;font-style:normal;opacity:.45;font-size:11px;white-space:nowrap}
+  .cmd-empty{padding:10px;font-size:12px;opacity:.6}
   .box{
     border:1px solid var(--line);border-radius:14px;background:var(--bg);
     box-shadow:0 2px 10px rgba(16,20,34,.05);padding:7px 7px 7px 8px;
@@ -693,6 +709,7 @@
 
     <div class="composer">
       <div class="composer-in">
+        <div class="cmd-pop" id="cmdPop" hidden></div>
         <div class="skillbar" id="skillBar" hidden>
           <span>技能</span><b id="skillName"></b><span class="how" id="skillHow"></span>
           <button class="x" id="skillClear" title="不使用技能">×</button>
@@ -835,6 +852,7 @@ const state = {
   filter: '', atts: [], uploading: 0,
   collapsed: {}, theme: 'light',
   skillManual: null, skillAuto: null, skillMute: '',
+  cmdMode: '', cmdItems: [], cmdIdx: 0, cmdStart: 0, tree: { ws: '', files: [] },
   skillView: null, skillQuery: '', skillInstall: null
 };
 
@@ -1698,6 +1716,137 @@ function renderSkillCount() {
   $('#skillCount').textContent = state.skills.length;
 }
 
+/* ================= 输入框命令面板：/ 技能、@ 文件 ================= */
+function currentWorkspace() {
+  const s = state.sessions.find(x => x.id === state.current);
+  const f = s && s.folder ? state.folderMeta[s.folder] : null;
+  return (f && f.workspace) || state.cfg.workspace || '';
+}
+
+function closeCmd() {
+  state.cmdMode = '';
+  state.cmdItems = [];
+  state.cmdIdx = 0;
+  const box = $('#cmdPop');
+  if (box) { box.hidden = true; box.innerHTML = ''; }
+}
+
+function paintCmd() {
+  const box = $('#cmdPop');
+  if (!state.cmdMode) { box.hidden = true; return; }
+  if (!state.cmdItems.length) {
+    box.innerHTML = '<div class="cmd-empty">' +
+      (state.cmdMode === 'skill' ? '没找到匹配的技能，接着打字或回车直接发送' : '没找到文件（先给分组设个项目文件夹）') +
+      '</div>';
+    box.hidden = false;
+    return;
+  }
+  box.innerHTML = state.cmdItems.map((it, i) =>
+    '<button class="cmd-item' + (i === state.cmdIdx ? ' on' : '') + '" data-i="' + i + '">' +
+    '<b>' + esc(it.title) + '</b><span>' + esc(it.sub || '') + '</span>' +
+    '<i>' + esc(it.tail || '') + '</i></button>').join('');
+  box.hidden = false;
+}
+
+function cmdScroll() {
+  const on = $('#cmdPop .cmd-item.on');
+  if (on && on.scrollIntoView) on.scrollIntoView({ block: 'nearest' });
+}
+
+async function ensureTree() {
+  const ws = currentWorkspace();
+  if (!ws) return [];
+  if (state.tree.ws === ws && state.tree.files.length) return state.tree.files;
+  try {
+    const r = await (await postJSON('/api/tree', { workspace: ws })).json();
+    state.tree = { ws: ws, files: r.files || [] };
+  } catch (e) {
+    state.tree = { ws: ws, files: [] };
+  }
+  return state.tree.files;
+}
+
+function skillMatches(q) {
+  const s = q.trim().toLowerCase();
+  const list = state.skills.filter(sk => {
+    if (!s) return true;
+    const hay = (sk.name + ' ' + (sk.description || '') + ' ' +
+      (sk.keywords || []).join(' ')).toLowerCase();
+    return hay.indexOf(s) >= 0;
+  }).slice(0, 8);
+  return list.map(sk => ({
+    title: sk.name, sub: sk.description || '', tail: '技能',
+    act: () => {
+      setSkillManual(sk.name);
+      const t = $('#input');
+      t.value = '';
+      t.style.height = 'auto';
+      t.dispatchEvent(new Event('input'));
+      t.focus();
+    }
+  }));
+}
+
+async function fileMatches(q) {
+  const files = await ensureTree();
+  const s = q.trim().toLowerCase();
+  const hit = files.filter(f => !s || f.toLowerCase().indexOf(s) >= 0);
+  const rank = f => (f.split('/').pop().toLowerCase().indexOf(s) >= 0 ? 0 : 1);
+  hit.sort((a, b) => rank(a) - rank(b) || a.length - b.length);
+  return hit.slice(0, 10).map(rel => ({
+    title: rel.split('/').pop(), sub: rel, tail: '文件',
+    act: () => insertAtRef(rel)
+  }));
+}
+
+function insertAtRef(rel) {
+  const t = $('#input');
+  const v = t.value;
+  const pos = t.selectionStart == null ? v.length : t.selectionStart;
+  const start = state.cmdStart;
+  const token = '@' + rel + ' ';
+  t.value = v.slice(0, start) + token + v.slice(pos);
+  const caret = start + token.length;
+  t.setSelectionRange(caret, caret);
+  t.dispatchEvent(new Event('input'));
+  t.focus();
+}
+
+function updateCmd() {
+  const t = $('#input');
+  const v = t.value;
+  const pos = t.selectionStart == null ? v.length : t.selectionStart;
+  const before = v.slice(0, pos);
+
+  const mSkill = pos === v.length ? before.match(/^\/([^\s]*)$/) : null;
+  if (mSkill) {
+    const items = skillMatches(mSkill[1]);
+    state.cmdMode = 'skill';
+    state.cmdItems = items;
+    state.cmdIdx = Math.min(state.cmdIdx, Math.max(0, items.length - 1));
+    paintCmd();
+    return;
+  }
+
+  const mFile = before.match(/(^|[\s(（])@([^\s@]*)$/);
+  if (mFile) {
+    state.cmdMode = 'file';
+    state.cmdStart = pos - mFile[2].length - 1;
+    state.cmdIdx = 0;
+    state.cmdItems = [];
+    paintCmd();
+    fileMatches(mFile[2]).then(items => {
+      if (state.cmdMode !== 'file') return;
+      state.cmdItems = items;
+      state.cmdIdx = 0;
+      paintCmd();
+    });
+    return;
+  }
+
+  closeCmd();
+}
+
 /* 技能库弹层 */
 function openSkills() {
   state.skillView = null;
@@ -2119,8 +2268,17 @@ function composeMessage(text) {
   const sk = state.skillManual || state.skillAuto;
   if (sk) {
     const body = (sk.prompt || sk.content || '').trim();
-    out = '【技能：' + sk.name + '】请严格按以下技能说明执行，不要跳过步骤。\n\n' +
-      body + '\n\n——————\n' + (out || '按上面的技能说明处理当前任务。');
+    const plain = (text || '').trim();
+    const head = '【技能：' + sk.name + '】请严格按以下技能说明执行，不要跳过步骤。\n\n';
+    if (/\$ARGUMENTS|\{\{args\}\}/.test(body)) {
+      const filled = body
+        .replace(/\$ARGUMENTS/g, () => plain || '（按当前上下文处理）')
+        .replace(/\{\{args\}\}/g, () => plain || '（按当前上下文处理）');
+      const extra = state.atts.some(a => !a.uploading) ? out : '';
+      out = head + filled + (extra ? '\n\n——————\n' + extra : '');
+    } else {
+      out = head + body + '\n\n——————\n' + (out || '按上面的技能说明处理当前任务。');
+    }
   }
   return out;
 }
@@ -2722,8 +2880,40 @@ $('#input').addEventListener('input', () => {
     }
   }
   syncSend();
+  updateCmd();
 });
+
+$('#input').addEventListener('blur', () => setTimeout(closeCmd, 150));
+
+$('#cmdPop').addEventListener('mousedown', e => {
+  const btn = e.target.closest('.cmd-item');
+  if (!btn) return;
+  e.preventDefault();
+  const it = state.cmdItems[+btn.dataset.i];
+  closeCmd();
+  if (it) it.act();
+});
+
 $('#input').addEventListener('keydown', e => {
+  const open = !$('#cmdPop').hidden && state.cmdItems.length > 0;
+  if (open) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const n = state.cmdItems.length;
+      state.cmdIdx = (state.cmdIdx + (e.key === 'ArrowDown' ? 1 : n - 1)) % n;
+      paintCmd();
+      cmdScroll();
+      return;
+    }
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.isComposing) {
+      e.preventDefault();
+      const it = state.cmdItems[state.cmdIdx];
+      closeCmd();
+      if (it) it.act();
+      return;
+    }
+    if (e.key === 'Escape') { e.preventDefault(); closeCmd(); return; }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 });
 
@@ -2757,6 +2947,7 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     closeMenu();
+    closeCmd();
     if (!$('#skillLayer').hidden) closeSkills();
     if (!$('#promptLayer').hidden) $('#promptCancel').click();
     if (!$('#pwLayer').hidden) closePw();

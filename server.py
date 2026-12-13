@@ -2455,6 +2455,9 @@ class Handler(BaseHTTPRequestHandler):
             tok = (body.get("token") or "").strip()
             try:
                 import dsweb
+                tok = dsweb.clean_token(tok)
+                if tok and len(tok) < 40:
+                    return self._json({"error": "这段不像 userToken（太短），复制 value 那一整串 eyJ…"}, 400)
                 saved = dsweb.save_token(tok)
                 return self._json({"ok": True, "set": bool(saved),
                                    "mask": dsweb.mask_token(saved)})
@@ -2469,9 +2472,11 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.time()
             try:
                 import dsweb
-                tok = dsweb.load_token()
+                tok = dsweb.clean_token(body.get("token") or "") or dsweb.load_token()
                 if not tok:
                     return self._json({"ok": False, "error": "还没填 userToken"}, 400)
+                if body.get("token"):
+                    dsweb.save_token(tok)
                 res, ans = dsweb.search(q, token=tok, timeout=60, limit=8)
                 return self._json({"ok": True, "elapsed": round(time.time() - t0, 1),
                                    "results": res, "answer": ans[:600]})

@@ -3405,11 +3405,14 @@ $('#dsTest').onclick = async () => {
   btn.disabled = true;
   $('#dsOut').textContent = '搜索中…（要解一次 PoW，通常 3～8 秒）';
   try {
-    const r = await (await postJSON('/api/ds-test', { query: '宿迁今天天气' })).json();
+    const r = await (await postJSON('/api/ds-test', {
+      query: '宿迁今天天气', token: $('#dsTok').value.trim()
+    })).json();
     if (!r || !r.ok) {
       $('#dsOut').innerHTML = '<span style="color:#f87171">失败：' +
         ((r && r.error) || '未知错误') + '</span>';
     } else {
+      if ($('#dsTok').value.trim()) { $('#dsTok').value = ''; refreshDs(); }
       const lines = ['<b>耗时 ' + r.elapsed + 's，结果 ' + (r.results || []).length + ' 条</b>'];
       (r.results || []).forEach((x, i) => {
         lines.push((i + 1) + '. <a href="' + x.url + '" target="_blank" style="color:var(--ac)">' +

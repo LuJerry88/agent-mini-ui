@@ -32,6 +32,24 @@ class DsError(Exception):
 
 # ---------- token 存取 ----------
 
+def clean_token(text):
+    """容忍几种粘贴形态：纯 JWT、带引号、以及 DevTools 里整行 {"value":"..."}"""
+    t = (text or "").strip()
+    if not t:
+        return ""
+    if t[0] in "{[":
+        try:
+            obj = json.loads(t)
+            if isinstance(obj, dict):
+                t = str(obj.get("value") or obj.get("token") or "")
+        except Exception:
+            pass
+    t = t.strip().strip('"').strip("'").strip()
+    if t.startswith("Bearer "):
+        t = t[7:].strip()
+    return t
+
+
 def load_token():
     try:
         with open(TOKEN_FILE, "r", encoding="utf-8") as f:
@@ -227,6 +245,7 @@ def _norm_results(items):
 def search(query, token=None, timeout=45, limit=8, answer=False):
     """返回 (results, answer_text)。results: [{title,url,snippet,site,date}]"""
     token = token or load_token()
+    token = clean_token(token)
     if not token:
         raise DsError("还没填 DeepSeek 网页账号的 userToken")
 

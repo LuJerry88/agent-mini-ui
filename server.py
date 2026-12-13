@@ -447,6 +447,160 @@ def capture_screen(user, scale_max=2200):
     }
 
 
+SNIP_LOCK = threading.Lock()
+
+SNIP_PS = r"""$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class DpiAw { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
+[DpiAw]::SetProcessDPIAware() | Out-Null
+$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($vs.Location, [System.Drawing.Point]::Empty, $vs.Size)
+$g.Dispose()
+$f = New-Object System.Windows.Forms.Form
+$f.FormBorderStyle = 'None'
+$f.StartPosition = 'Manual'
+$f.Bounds = $vs
+$f.TopMost = $true
+$f.ShowInTaskbar = $false
+$f.Cursor = [System.Windows.Forms.Cursors]::Cross
+$f.BackColor = [System.Drawing.Color]::Black
+$f.KeyPreview = $true
+$script:bmp = $bmp
+$script:sel = New-Object System.Drawing.Rectangle 0, 0, 0, 0
+$script:down = $false
+$script:sx = 0
+$script:sy = 0
+$f.Add_Paint({
+  param($s, $e)
+  $e.Graphics.DrawImage($script:bmp, 0, 0)
+  $mask = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(110, 0, 0, 0))
+  $e.Graphics.FillRectangle($mask, 0, 0, $script:bmp.Width, $script:bmp.Height)
+  $mask.Dispose()
+  if ($script:sel.Width -gt 0 -and $script:sel.Height -gt 0) {
+    $dst = New-Object System.Drawing.Rectangle $script:sel.X, $script:sel.Y, $script:sel.Width, $script:sel.Height
+    $e.Graphics.DrawImage($script:bmp, $dst, $script:sel, [System.Drawing.GraphicsUnit]::Pixel)
+    $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 77, 107, 254)), 2
+    $e.Graphics.DrawRectangle($pen, $script:sel)
+    $pen.Dispose()
+  }
+  $font = New-Object System.Drawing.Font 'Microsoft YaHei', 15
+  $e.Graphics.DrawString('拖一个框选区，Esc 取消', $font, [System.Drawing.Brushes]::White, 26, 26)
+  $font.Dispose()
+})
+$f.Add_MouseDown({
+  param($s, $e)
+  $script:down = $true
+  $script:sx = $e.X
+  $script:sy = $e.Y
+  $script:sel = New-Object System.Drawing.Rectangle $e.X, $e.Y, 0, 0
+})
+$f.Add_MouseMove({
+  param($s, $e)
+  if ($script:down) {
+    $x = [Math]::Min($script:sx, $e.X)
+    $y = [Math]::Min($script:sy, $e.Y)
+    $w = [Math]::Abs($e.X - $script:sx)
+    $h = [Math]::Abs($e.Y - $script:sy)
+    $script:sel = New-Object System.Drawing.Rectangle $x, $y, $w, $h
+    $s.Invalidate()
+  }
+})
+$f.Add_MouseUp({
+  param($s, $e)
+  $script:down = $false
+  $s.Close()
+})
+$f.Add_KeyDown({
+  param($s, $e)
+  if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) {
+    $script:sel = New-Object System.Drawing.Rectangle 0, 0, 0, 0
+    $s.Close()
+  }
+})
+$script:guard = New-Object System.Windows.Forms.Timer
+$script:guard.Interval = 120000
+$script:guard.Add_Tick({
+  $script:sel = New-Object System.Drawing.Rectangle 0, 0, 0, 0
+  $script:guard.Stop()
+  $f.Close()
+})
+$script:guard.Start()
+if ($env:AM_SNIP_TEST -eq '1') {
+  $script:tm = New-Object System.Windows.Forms.Timer
+  $script:tm.Interval = 500
+  $script:tm.Add_Tick({
+    $script:sel = New-Object System.Drawing.Rectangle 120, 120, 400, 250
+    $script:tm.Stop()
+    $f.Close()
+  })
+  $script:tm.Start()
+}
+$f.ShowDialog() | Out-Null
+if ($script:sel.Width -gt 8 -and $script:sel.Height -gt 8) {
+  $crop = $script:bmp.Clone($script:sel, $script:bmp.PixelFormat)
+  $crop.Save('__DEST__', [System.Drawing.Imaging.ImageFormat]::Png)
+  $crop.Dispose()
+  Write-Output 'OK'
+} else {
+  Write-Output 'CANCEL'
+}
+$script:bmp.Dispose()
+$f.Dispose()
+"""
+
+
+def snip_region(user):
+    """在电脑屏幕上弹一个全屏覆盖层，让用户直接拖一个框选区。"""
+    if not SNIP_LOCK.acquire(blocking=False):
+        return {"error": "已经有一个选区框开着，先拖完或按 Esc"}
+    ws = Path(read_config()["workspace"])
+    updir = ws / "uploads" / safe_dirname(user)
+    updir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    dest = updir / f"{stamp}_选区.png"
+    n = 1
+    while dest.exists():
+        dest = updir / f"{stamp}_{n}_选区.png"
+        n += 1
+    script = SNIP_PS.replace("__DEST__", str(dest).replace("'", "''"))
+    tf = None
+    try:
+        fd, tf = tempfile.mkstemp(prefix="amsnip_", suffix=".ps1")
+        os.close(fd)
+        with open(tf, "w", encoding="utf-8-sig", newline="\r\n") as fh:
+            fh.write(script)
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", tf],
+            capture_output=True, text=True, timeout=300,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        text = ((out.stdout or "") + "\n" + (out.stderr or "")).strip()
+    except subprocess.TimeoutExpired:
+        return {"error": "等你拖选区太久（5 分钟），超时了"}
+    except OSError as e:
+        return {"error": "打不开选区框：%s" % e}
+    finally:
+        SNIP_LOCK.release()
+        if tf:
+            try:
+                os.unlink(tf)
+            except OSError:
+                pass
+    if "CANCEL" in text:
+        return {"canceled": True}
+    if not dest.exists() or dest.stat().st_size == 0:
+        return {"error": "选区截图失败：" + (text[:300] or "没有生成图片")}
+    return {
+        "ok": True, "name": dest.name,
+        "rel": f"uploads/{safe_dirname(user)}/{dest.name}",
+        "abs": str(dest), "size": dest.stat().st_size,
+    }
+
+
 # ---- 每个项目自己的记忆（agent-mini 的 memory.json 同格式）----
 def folder_memory_file(name):
     return MEM_DIR / (_folder_slug(name) + ".json")
@@ -1705,6 +1859,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if p == "/api/screenshot":
             return self._json(capture_screen(user))
+
+        if p == "/api/snip":
+            return self._json(snip_region(user))
 
         return self._json({"error": "not found"}, 404)
 

@@ -474,30 +474,6 @@
   .m-head input:focus{border-color:var(--accent-line)}
   .m-body{padding:14px;overflow-y:auto;flex:1;min-height:0}
 
-  /* 截屏选区 */
-  #shotLayer{z-index:170}
-  .shot-card{
-    width:min(1120px,96vw);max-height:94vh;background:var(--bg);border:1px solid var(--line);
-    border-radius:14px;box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;
-  }
-  .shot-head{display:flex;align-items:center;gap:10px;padding:11px 14px;border-bottom:1px solid var(--line)}
-  .shot-head h3{margin:0;font-size:14px;font-weight:600;white-space:nowrap}
-  .shot-tip{flex:1;min-width:0;font-size:12px;color:var(--sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .shot-wrap{padding:12px;background:#0b0e16;display:grid;place-items:center;overflow:auto;min-height:220px}
-  .shot-stage{position:relative;line-height:0;cursor:crosshair;touch-action:none;user-select:none}
-  .shot-stage video{display:block;width:100%;height:100%}
-  .shot-rect{
-    position:absolute;display:none;border:1px solid #fff;pointer-events:none;
-    box-shadow:0 0 0 9999px rgba(8,10,18,.55);
-  }
-  .shot-rect.show{display:block}
-  .shot-size{
-    position:absolute;left:0;top:-22px;padding:1px 6px;border-radius:5px;background:rgba(0,0,0,.72);
-    color:#fff;font-size:11px;line-height:18px;white-space:nowrap;
-  }
-  .shot-foot{display:flex;justify-content:flex-end;gap:8px;padding:10px 14px;border-top:1px solid var(--line)}
-  .shot-foot .btn-sm.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
-
   /* 项目设置 / 项目记忆 */
   .proj-tabs{display:flex;gap:6px;margin:0 0 12px}
   .proj-tabs button{padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--sub);font-size:12.5px;cursor:pointer;font-family:inherit}
@@ -775,30 +751,6 @@
 <div class="menu-pop" id="menuPop" hidden></div>
 <div class="menu-pop" id="subPop" hidden></div>
 <div class="toast" id="toast"></div>
-
-<!-- 截屏选区 -->
-<div class="modal" id="shotLayer" hidden>
-  <div class="shot-card">
-    <div class="shot-head">
-      <h3>截屏</h3>
-      <span class="shot-tip" id="shotTip">在画面上拖出一个框，Enter 确认、Esc 取消</span>
-      <button class="icon-btn" id="shotClose" title="关闭">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
-      </button>
-    </div>
-    <div class="shot-wrap" id="shotWrap">
-      <div class="shot-stage" id="shotStage">
-        <video id="shotVideo" autoplay muted playsinline></video>
-        <div class="shot-rect" id="shotRect"><span class="shot-size" id="shotSize"></span></div>
-      </div>
-    </div>
-    <div class="shot-foot">
-      <button class="btn-sm" id="shotWhole">整屏</button>
-      <button class="btn-sm" id="shotCancel">取消</button>
-      <button class="btn-sm on" id="shotOk">使用选区</button>
-    </div>
-  </div>
-</div>
 
 <!-- 技能库 -->
 <div class="modal" id="skillLayer" hidden>
@@ -2968,174 +2920,26 @@ $('#newFolderBtn').onclick = async () => {
 
 /* 附件 */
 $('#clipBtn').onclick = () => $('#fileInput').click();
-/* 截屏：优先浏览器选区，不支持时退回整屏 */
-const shotSt = { stream: null, ratio: 1, sel: null, drag: false, sx: 0, sy: 0 };
-
-async function openShot() {
-  if (!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)) {
-    toast('这个浏览器不支持选区截屏（需 https 或 localhost），改用整屏');
-    return shootWhole();
-  }
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: false });
-  } catch (e) {
-    if (e && (e.name === 'NotAllowedError' || e.name === 'AbortError')) return;
-    toast('打不开屏幕共享：' + (e.message || e.name) + '，改用整屏');
-    return shootWhole();
-  }
-  shotSt.stream = stream;
-  shotSt.sel = null;
-  shotSt.drag = false;
-  $('#shotLayer').hidden = false;
-  const v = $('#shotVideo');
-  v.onloadedmetadata = () => fitShotStage();
-  v.srcObject = stream;
-  await v.play().catch(() => {});
-  fitShotStage();
-  setShotSel(null);
-  const track = stream.getVideoTracks()[0];
-  if (track) track.addEventListener('ended', closeShot);
-}
-
-function fitShotStage() {
-  const v = $('#shotVideo');
-  const vw = v.videoWidth || 1280;
-  const vh = v.videoHeight || 720;
-  const maxW = Math.min(window.innerWidth - 76, 1080);
-  const maxH = Math.max(240, window.innerHeight - 240);
-  const k = Math.min(maxW / vw, maxH / vh);
-  const w = Math.max(160, Math.round(vw * k));
-  const h = Math.max(90, Math.round(vh * k));
-  const st = $('#shotStage');
-  st.style.width = w + 'px';
-  st.style.height = h + 'px';
-  shotSt.ratio = vw / w;
-}
-
-function setShotSel(sel) {
-  const rect = $('#shotRect');
-  shotSt.sel = sel;
-  if (!sel || sel.w < 2 || sel.h < 2) {
-    rect.classList.remove('show');
-    $('#shotSize').textContent = '';
-    return;
-  }
-  rect.style.left = sel.x + 'px';
-  rect.style.top = sel.y + 'px';
-  rect.style.width = sel.w + 'px';
-  rect.style.height = sel.h + 'px';
-  rect.classList.add('show');
-  const r = shotSt.ratio;
-  $('#shotSize').textContent = Math.round(sel.w * r) + ' × ' + Math.round(sel.h * r);
-}
-
-function stageBox() {
-  const r = $('#shotStage').getBoundingClientRect();
-  return { left: r.left, top: r.top, w: r.width, h: r.height };
-}
-
-function shotPoint(e) {
-  const b = stageBox();
-  return {
-    x: Math.min(Math.max(e.clientX - b.left, 0), b.w),
-    y: Math.min(Math.max(e.clientY - b.top, 0), b.h)
-  };
-}
-
-function closeShot() {
-  const s = shotSt.stream;
-  if (s) s.getTracks().forEach(t => t.stop());
-  shotSt.stream = null;
-  shotSt.drag = false;
-  $('#shotVideo').srcObject = null;
-  $('#shotLayer').hidden = true;
-  setShotSel(null);
-}
-
-async function confirmShot() {
-  const sel = shotSt.sel;
-  if (!sel || sel.w < 8 || sel.h < 8) return toast('先拖一个框，或者点“整屏”');
-  const v = $('#shotVideo');
-  const r = shotSt.ratio;
-  const cw = Math.max(1, Math.round(sel.w * r));
-  const ch = Math.max(1, Math.round(sel.h * r));
-  const c = document.createElement('canvas');
-  c.width = cw;
-  c.height = ch;
-  c.getContext('2d').drawImage(v, Math.round(sel.x * r), Math.round(sel.y * r), cw, ch, 0, 0, cw, ch);
-  const blob = await new Promise(res => c.toBlob(res, 'image/png'));
-  if (!blob) return toast('截取失败，再试一次');
-  const d = new Date();
-  const p2 = n => String(n).padStart(2, '0');
-  const name = '截图_' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + '.png';
-  closeShot();
-  uploadFiles([new File([blob], name, { type: 'image/png' })]);
-  toast('选区已加入附件');
-}
-
-async function shootWhole() {
+/* 截屏：在电脑屏幕上直接拖选区（覆盖层由服务端弹出） */
+$('#shotBtn').onclick = async () => {
   const btn = $('#shotBtn');
   if (btn.disabled) return;
   btn.disabled = true;
-  toast('截屏中…（截的是电脑整屏，2 秒后抓取）');
+  toast('在屏幕上拖一个框，Esc 取消');
   try {
-    await new Promise(r => setTimeout(r, 1800));
-    const r = await postJSON('/api/screenshot', {});
+    const r = await postJSON('/api/snip', {});
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if (d.canceled) { toast('已取消'); return; }
     state.atts.push({ name: d.name, rel: d.rel, abs: d.abs, size: d.size });
     renderAttach();
-    toast('整屏已作为附件加入');
+    toast('选区已加入附件');
   } catch (e) {
-    toast('截屏失败：' + e.message);
+    toast('选区截图失败：' + e.message);
   } finally {
     btn.disabled = false;
   }
-}
-
-$('#shotBtn').onclick = openShot;
-$('#shotStage').addEventListener('pointerdown', e => {
-  if ($('#shotLayer').hidden) return;
-  const p = shotPoint(e);
-  shotSt.drag = true;
-  shotSt.sx = p.x;
-  shotSt.sy = p.y;
-  try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}
-  setShotSel({ x: p.x, y: p.y, w: 0, h: 0 });
-});
-$('#shotStage').addEventListener('pointermove', e => {
-  if (!shotSt.drag) return;
-  const p = shotPoint(e);
-  const x = Math.min(p.x, shotSt.sx);
-  const y = Math.min(p.y, shotSt.sy);
-  setShotSel({ x, y, w: Math.abs(p.x - shotSt.sx), h: Math.abs(p.y - shotSt.sy) });
-});
-$('#shotStage').addEventListener('pointerup', () => {
-  if (!shotSt.drag) return;
-  shotSt.drag = false;
-  if (shotSt.sel && (shotSt.sel.w < 8 || shotSt.sel.h < 8)) setShotSel(null);
-});
-$('#shotWhole').onclick = () => {
-  const b = stageBox();
-  setShotSel({ x: 0, y: 0, w: b.w, h: b.h });
 };
-$('#shotOk').onclick = confirmShot;
-$('#shotCancel').onclick = closeShot;
-$('#shotClose').onclick = closeShot;
-$('#shotLayer').addEventListener('pointerdown', e => {
-  if (e.target.id === 'shotLayer') closeShot();
-});
-window.addEventListener('resize', () => {
-  if ($('#shotLayer').hidden) return;
-  fitShotStage();
-  setShotSel(null);
-});
-document.addEventListener('keydown', e => {
-  if ($('#shotLayer').hidden) return;
-  if (e.key === 'Escape') { e.preventDefault(); closeShot(); }
-  if (e.key === 'Enter') { e.preventDefault(); confirmShot(); }
-});
 $('#fileInput').addEventListener('change', e => {
   uploadFiles(e.target.files);
   e.target.value = '';

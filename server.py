@@ -2611,6 +2611,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "消息为空"}, 400)
         message = expand_at_refs(message, workspace,
                                  allow_abs=self._client_is_local())
+        # 自动联网：用户问的是"最新/今天/价格"这类，先抓一次再交给模型。
+        web_source, web_hits = "", []
+        if body.get("webAuto", True):
+            try:
+                from websearch import needs_web, search, build_query
+                if needs_web(message):
+                    web_source, web_hits = search(build_query(message), limit=5, timeout=8)
+            except Exception:
+                web_source, web_hits = "", []
+        prompt = message
+        if web_hits:
+            from websearch import format_block
+            prompt = format_block(web_source, web_hits) + "\n\n" + message
         if not exe:
             return self._json({"error": "找不到 agent-mini 可执行文件"}, 500)
         if sid and not can_see(sid, user):
@@ -2618,7 +2631,7 @@ class Handler(BaseHTTPRequestHandler):
 
         run_id = uuid.uuid4().hex[:12]
         report = REPORT_DIR / f"{run_id}.json"
-        cmd = [exe, "chat", "-m", message]
+        cmd = [exe, "chat", "-m", prompt]
         if sid:
             cmd += ["-s", sid]
         cmd += ["--provider", cfg["provider"], "--model", model]
@@ -2671,6 +2684,9 @@ class Handler(BaseHTTPRequestHandler):
 
         RUNS[run_id] = (proc, user)
         emit({"type": "start", "runId": run_id, "model": model, "workspace": workspace})
+        if web_hits:
+            emit({"type": "log", "kind": "text",
+                  "text": "🌐 自动联网 %s · %d 条" % (web_source, len(web_hits)), "name": ""})
 
         tools = []
         buf_text = []

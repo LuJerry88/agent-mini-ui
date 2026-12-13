@@ -26,3 +26,6 @@ desktop.ini
 *.log
 *.tmp
 *.bak
+# 本地备份
+.backup-*/
+

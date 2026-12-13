@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#ffffff">
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=1">
 <title>Agent Mini</title>
 <style>
   :root{
@@ -450,6 +452,32 @@
   .m-head input:focus{border-color:var(--accent-line)}
   .m-body{padding:14px;overflow-y:auto;flex:1;min-height:0}
 
+  /* 项目设置 / 项目记忆 */
+  .proj-tabs{display:flex;gap:6px;margin:0 0 12px}
+  .proj-tabs button{padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--sub);font-size:12.5px;cursor:pointer;font-family:inherit}
+  .proj-tabs button.on{background:var(--accent-soft);border-color:var(--accent-line);color:var(--accent);font-weight:600}
+  .proj-sec{border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px;background:var(--bg-soft)}
+  .proj-sec h4{margin:0 0 2px;font-size:12.5px;font-weight:600;color:var(--text)}
+  .proj-sec .tip{font-size:11px;color:var(--sub);margin:0 0 8px;line-height:1.5}
+  .proj-lab{display:block;font-size:11.5px;color:var(--sub);margin:9px 0 4px}
+  .proj-inp{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:12.5px;outline:none;font-family:inherit;box-sizing:border-box}
+  .proj-inp:focus{border-color:var(--accent-line)}
+  textarea.proj-inp{min-height:92px;resize:vertical;line-height:1.6}
+  .proj-two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .proj-row{display:flex;gap:8px;align-items:center}
+  .proj-row .proj-inp{flex:1;min-width:0}
+  .proj-row .btn-sm{flex:none;white-space:nowrap}
+  .proj-acts{display:flex;gap:8px;justify-content:flex-end;align-items:center;margin-top:10px}
+  .fact{display:flex;gap:8px;align-items:flex-start;padding:7px 0;border-bottom:1px dashed var(--line);font-size:12.5px}
+  .fact:last-child{border-bottom:none}
+  .fact b{font-weight:600;white-space:nowrap;color:var(--text)}
+  .fact span{color:var(--sub);flex:1;min-width:0;word-break:break-word}
+  .fact .x{border:none;background:none;color:var(--sub);cursor:pointer;padding:0 2px;font-size:14px;line-height:1;font-family:inherit}
+  .fact .x:hover{color:var(--danger)}
+  .proj-hint{font-size:11px;color:var(--sub);margin-top:6px;word-break:break-all;line-height:1.5}
+  .proj-empty{font-size:11.5px;color:var(--sub);padding:6px 0}
+  @media (max-width:560px){ .proj-two{grid-template-columns:1fr} }
+
   .sk-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px}
   .sk-card{border:1px solid var(--line);border-radius:10px;padding:11px 12px;background:var(--bg-soft);display:flex;flex-direction:column;gap:6px}
   .sk-card:hover{border-color:var(--accent-line)}
@@ -727,6 +755,41 @@
   </div>
 </div>
 
+<!-- 项目设置 / 项目记忆 -->
+<div class="modal" id="projLayer" hidden>
+  <div class="modal-card" style="width:min(640px,96vw)">
+    <div class="m-head">
+      <h3 id="projTitle">项目</h3>
+      <div class="grow"></div>
+      <button class="icon-btn" id="projClose" title="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="m-body" id="projBody"></div>
+  </div>
+</div>
+
+<!-- 新建分组 -->
+<div class="modal" id="nfLayer" hidden>
+  <div class="modal-card" style="width:min(480px,94vw)">
+    <div class="m-head"><h3>新建分组</h3></div>
+    <div class="m-body">
+      <span class="proj-lab" style="margin-top:0">分组名</span>
+      <input class="proj-inp" id="nfName" placeholder="比如：effGen、命理、工作" maxlength="40">
+      <span class="proj-lab">项目文件夹（可不填）</span>
+      <div class="proj-row">
+        <input class="proj-inp" id="nfWs" placeholder="例如 D:\\work\\my-project，不存在会自动创建">
+        <button class="btn-sm" id="nfBrowse">浏览…</button>
+      </div>
+      <div class="proj-hint">不填就用全局工作目录；填了以后在这个分组里发的消息都在这里干活。</div>
+    </div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;padding:0 14px 14px">
+      <button class="btn-sm" id="nfCancel">取消</button>
+      <button class="btn-sm primary" id="nfOk">创建</button>
+    </div>
+  </div>
+</div>
+
 <!-- 登录 -->
 <div class="auth" id="authLayer" hidden>
   <div class="auth-card">
@@ -766,8 +829,8 @@ const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 
 const state = {
-  user: '', authMode: 'login',
-  sessions: [], models: [], skills: [], folders: [], cfg: {},
+  user: '', authMode: 'login', allowRegister: true,
+  sessions: [], models: [], skills: [], folders: [], folderMeta: {}, cfg: {},
   current: null, draftId: null, draftSeq: 0, runs: {}, pendingFolder: null,
   filter: '', atts: [], uploading: 0,
   collapsed: {}, theme: 'light',
@@ -1120,7 +1183,8 @@ function renderSessions() {
     const closed = !!state.collapsed[key];
     html += '<div class="grp' + (closed ? ' closed' : '') + '" data-key="' + esc(key) + '">' +
       '<div class="grp-head" data-k="' + esc(key) + '">' + arrowSVG() +
-      '<span class="grp-name">' + esc(f) + '</span>' +
+      '<span class="grp-name" title="' + esc((state.folderMeta[f] || {}).workspace
+          ? '目录：' + (state.folderMeta[f] || {}).workspace : '未设项目文件夹') + '">' + esc(f) + '</span>' +
       '<span class="cnt">' + items.length + '</span>' +
       '<button class="fmore" data-fold="' + esc(f) + '" title="分组操作">···</button></div>' +
       (closed ? '' : (items.length ? items.map(sessItemHTML).join('')
@@ -1236,10 +1300,8 @@ function openMoveMenu(id, x, y) {
   }));
   if (items.length) items.push({ sep: true });
   items.push({ label: '新建分组…', run: async () => {
-    const name = await askText('新建分组', '', '比如：工作、学习');
-    if (!name) return;
-    if (!(await createFolder(name))) return;
-    await moveToFolder(id, name);
+    const r = await createFolderFlow();
+    if (r) await moveToFolder(id, r.name);
   }});
   if (s.folder) items.push({ label: '移出分组', run: () => moveToFolder(id, '') });
   openSubMenu(x, y, items);
@@ -1250,12 +1312,16 @@ function openFolderMenu(name, anchor) {
   openMenu(r.left, r.bottom + 4, [
     { label: '在此分组新建对话', run: () => newChatInFolder(name) },
     { sep: true },
+    { label: '项目设置…', run: () => openProjectSheet(name, 'settings') },
+    { label: '项目记忆…', run: () => openProjectSheet(name, 'memory') },
+    { sep: true },
     { label: '重命名分组', run: async () => {
       const to = await askText('重命名分组', name, '');
       if (!to || to === name) return;
       const d = await (await postJSON('/api/folders', { op: 'rename', name, to })).json();
       if (d.error) return toast(d.error);
       state.folders = d.folders || [];
+      state.folderMeta = d.folderMeta || state.folderMeta;
       state.sessions.forEach(s => { if (s.folder === name) s.folder = to; });
       renderSessions();
       toast('已重命名');
@@ -1265,6 +1331,7 @@ function openFolderMenu(name, anchor) {
       const d = await (await postJSON('/api/folders', { op: 'del', name })).json();
       if (d.error) return toast(d.error);
       state.folders = d.folders || [];
+      state.folderMeta = d.folderMeta || state.folderMeta;
       state.sessions.forEach(s => { if (s.folder === name) s.folder = ''; });
       renderSessions();
       toast('已删除分组');
@@ -1272,20 +1339,259 @@ function openFolderMenu(name, anchor) {
   ]);
 }
 
-async function createFolder(name) {
-  const d = await (await postJSON('/api/folders', { op: 'add', name })).json();
+async function createFolder(name, workspace) {
+  const d = await (await postJSON('/api/folders', { op: 'add', name, workspace: workspace || '' })).json();
   if (d.error) { toast(d.error); return false; }
   state.folders = d.folders || [];
+  state.folderMeta = d.folderMeta || state.folderMeta;
   renderSessions();
   return true;
+}
+
+/* ================= 项目设置 / 项目记忆 ================= */
+const SANDBOX_LABELS = [
+  ['', '跟随全局设置'],
+  ['workspace', '只能改项目文件夹（推荐）'],
+  ['readonly', '只读，不许改文件'],
+  ['unrestricted', '完全放开（能装软件、改系统）']
+];
+
+$('#projClose').onclick = () => { state.proj = null; $('#projLayer').hidden = true; };
+
+/* 让电脑弹出“选文件夹”对话框（手机上点也弹在电脑上） */
+async function pickFolder() {
+  toast('正在电脑上打开选择框，选完就回来', 4000);
+  const r = await (await postJSON('/api/pick-folder', {})).json();
+  if (r.error) { toast(r.error); return ''; }
+  if (!r.path) { toast('没选文件夹'); return ''; }
+  return r.path;
+}
+
+/* 新建分组：名字 + 文件夹（可浏览，路径不存在会自动创建） */
+function askNewFolder() {
+  return new Promise(resolve => {
+    const layer = $('#nfLayer');
+    $('#nfName').value = '';
+    $('#nfWs').value = '';
+    layer.hidden = false;
+    setTimeout(() => $('#nfName').focus(), 60);
+    const done = v => {
+      layer.hidden = true;
+      $('#nfOk').onclick = null; $('#nfCancel').onclick = null; $('#nfBrowse').onclick = null;
+      $('#nfName').onkeydown = null;
+      resolve(v);
+    };
+    $('#nfCancel').onclick = () => done(null);
+    $('#nfBrowse').onclick = async () => {
+      const p = await pickFolder();
+      if (p) $('#nfWs').value = p;
+    };
+    $('#nfOk').onclick = () => {
+      const name = $('#nfName').value.trim();
+      if (!name) return toast('给分组起个名字');
+      done({ name: name, workspace: $('#nfWs').value.trim() });
+    };
+    $('#nfName').onkeydown = e => { if (e.key === 'Enter') $('#nfOk').click(); };
+  });
+}
+
+async function createFolderFlow() {
+  const r = await askNewFolder();
+  if (!r) return null;
+  if (state.folders.includes(r.name)) { toast('已经有这个分组了'); return null; }
+  const d = await (await postJSON('/api/folders', {
+    op: 'add', name: r.name, workspace: r.workspace, mkdir: true
+  })).json();
+  if (d.error) { toast(d.error); return null; }
+  state.folders = d.folders || [];
+  state.folderMeta = d.folderMeta || state.folderMeta;
+  renderSessions();
+  toast(r.workspace ? '已创建「' + r.name + '」，目录 ' + r.workspace : '已创建「' + r.name + '」');
+  return { name: r.name, agents: !!d.agentsCreated };
+}
+
+async function openProjectSheet(name, tab) {
+  const d = await (await postJSON('/api/project', { op: 'get', name })).json();
+  if (d.error) return toast(d.error);
+  state.proj = { name: name, d: d, tab: tab === 'memory' ? 'memory' : 'settings' };
+  renderProjSheet();
+  $('#projLayer').hidden = false;
+}
+
+/* 切页签前把没保存的输入先收进内存，免得白填一遍 */
+function captureProjEdits() {
+  const p = state.proj;
+  if (!p) return;
+  p.d.meta = p.d.meta || {};
+  if ($('#projWs')) p.d.meta.workspace = $('#projWs').value.trim();
+  if ($('#projModel')) p.d.meta.model = $('#projModel').value;
+  if ($('#projSandbox')) p.d.meta.sandbox = $('#projSandbox').value;
+  if ($('#projAgents')) p.d.agents_md = $('#projAgents').value;
+}
+
+function renderProjSheet() {
+  const p = state.proj;
+  if (!p) return;
+  const name = p.name, d = p.d, meta = d.meta || {};
+  const models = state.models.length ? state.models : (state.cfg.model ? [state.cfg.model] : []);
+  const facts = d.facts || [];
+  $('#projTitle').textContent = '项目 · ' + name;
+
+  const tabs = '<div class="proj-tabs">' +
+    '<button data-ptab="settings" class="' + (p.tab === 'settings' ? 'on' : '') + '">项目设置</button>' +
+    '<button data-ptab="memory" class="' + (p.tab === 'memory' ? 'on' : '') + '">项目记忆</button>' +
+    '</div>';
+
+  let body;
+  if (p.tab === 'settings') {
+    const modelOpts = '<option value="">跟随全局（' + esc(state.cfg.model || '默认') + '）</option>' +
+      models.map(m => '<option value="' + esc(m) + '"' + (meta.model === m ? ' selected' : '') + '>' +
+        esc(m) + '</option>').join('');
+    const sandboxOpts = SANDBOX_LABELS.map(([v, l]) =>
+      '<option value="' + v + '"' + ((meta.sandbox || '') === v ? ' selected' : '') + '>' +
+      esc(l) + '</option>').join('');
+    body =
+      '<div class="proj-sec">' +
+        '<h4>项目文件夹</h4>' +
+        '<p class="tip">在这个分组里发消息，就在这个文件夹里干活。里面的 AGENTS.md 会被自动读到。</p>' +
+        '<div class="proj-row">' +
+          '<input class="proj-inp" id="projWs" placeholder="例如 D:\\work\\my-project" value="' + esc(meta.workspace || '') + '">' +
+          '<button class="btn-sm" id="projBrowse">浏览…</button>' +
+        '</div>' +
+        '<div class="proj-two">' +
+          '<div><span class="proj-lab">默认模型</span><select class="proj-inp" id="projModel">' + modelOpts + '</select></div>' +
+          '<div><span class="proj-lab">权限</span><select class="proj-inp" id="projSandbox">' + sandboxOpts + '</select></div>' +
+        '</div>' +
+        '<div class="proj-acts">' +
+          '<button class="btn-sm" id="projUseCur">填入当前全局目录</button>' +
+          '<button class="btn-sm primary" id="projSave">保存设置</button>' +
+        '</div>' +
+      '</div>';
+  } else {
+    const factsHTML = facts.length
+      ? facts.map(f => '<div class="fact"><b>' + esc(f.key) + '</b><span>' + esc(f.value || '—') + '</span>' +
+          '<button class="x" data-factdel="' + esc(f.key) + '" title="删掉这条">×</button></div>').join('')
+      : '<div class="proj-empty">还没有记忆 · 下面加一条</div>';
+    body =
+      '<div class="proj-sec">' +
+        '<h4>项目规矩（AGENTS.md）</h4>' +
+        '<p class="tip">写一次，这个分组里的每个新对话都自动知道：用哪个包管理器、部署端口、哪些目录别动。</p>' +
+        '<textarea class="proj-inp" id="projAgents" placeholder="例如：&#10;- 用 pnpm，不用 npm&#10;- 部署在 8090 端口&#10;- 不要改 legacy/ 目录">' + esc(d.agents_md || '') + '</textarea>' +
+        '<div class="proj-acts"><button class="btn-sm primary" id="projAgentsSave">保存规矩</button></div>' +
+        (d.agents_path
+          ? '<div class="proj-hint">文件位置：' + esc(d.agents_path) + '</div>'
+          : '<div class="proj-hint">先到「项目设置」里填项目文件夹，才会写 AGENTS.md</div>') +
+      '</div>' +
+      '<div class="proj-sec">' +
+        '<h4>记忆条目 <span style="color:var(--sub);font-weight:400">· ' + facts.length + ' 条</span></h4>' +
+        '<p class="tip">只属于这个分组，别的分组看不到。</p>' +
+        factsHTML +
+        '<div class="proj-two" style="margin-top:10px">' +
+          '<input class="proj-inp" id="factKey" placeholder="标题，例如 部署端口" maxlength="60">' +
+          '<input class="proj-inp" id="factVal" placeholder="内容，例如 8090" maxlength="500">' +
+        '</div>' +
+        '<div class="proj-acts"><button class="btn-sm primary" id="factAdd">加一条记忆</button></div>' +
+      '</div>';
+  }
+
+  $('#projBody').innerHTML = tabs + body;
+
+  $('#projBody').querySelectorAll('[data-ptab]').forEach(b => {
+    b.onclick = () => {
+      if (b.dataset.ptab === p.tab) return;
+      captureProjEdits();
+      p.tab = b.dataset.ptab;
+      renderProjSheet();
+    };
+  });
+
+  if (p.tab === 'settings') bindProjSettings(name); else bindProjMemory(name);
+}
+
+function bindProjSettings(name) {
+  const p = state.proj;
+  const save = async mkdir => (await postJSON('/api/project', {
+    op: 'save', name,
+    workspace: $('#projWs').value.trim(),
+    model: $('#projModel').value,
+    sandbox: $('#projSandbox').value,
+    mkdir: !!mkdir
+  })).json();
+
+  $('#projSave').onclick = async () => {
+    let r = await save(false);
+    if (r.error && String(r.error).indexOf('不存在') >= 0) {
+      if (!confirm(r.error + '\n\n要现在新建这个文件夹吗？')) return;
+      r = await save(true);
+    }
+    if (r.error) return toast(r.error);
+    state.folderMeta[name] = r.meta;
+    p.d = r;
+    renderProjSheet();
+    toast('已保存');
+  };
+  $('#projUseCur').onclick = () => { $('#projWs').value = state.cfg.workspace || ''; };
+  $('#projBrowse').onclick = async () => {
+    const picked = await pickFolder();
+    if (picked) $('#projWs').value = picked;
+  };
+}
+
+function bindProjMemory(name) {
+  const p = state.proj;
+  $('#projAgentsSave').onclick = async () => {
+    const r = await (await postJSON('/api/project', {
+      op: 'agents.save', name, text: $('#projAgents').value
+    })).json();
+    if (r.error) return toast(r.error);
+    p.d = r;
+    renderProjSheet();
+    toast('规矩已保存，下一条消息就生效');
+  };
+
+  const addFact = async () => {
+    const key = $('#factKey').value.trim();
+    const value = $('#factVal').value.trim();
+    if (!key) return toast('先写个标题');
+    const r = await (await postJSON('/api/project', { op: 'fact.add', name, key, value })).json();
+    if (r.error) return toast(r.error);
+    p.d = r;
+    renderProjSheet();
+    toast('记住了');
+  };
+  $('#factAdd').onclick = addFact;
+  $('#factVal').onkeydown = e => { if (e.key === 'Enter') addFact(); };
+
+  $('#projBody').querySelectorAll('[data-factdel]').forEach(b => {
+    b.onclick = async () => {
+      if (!confirm('删掉「' + b.dataset.factdel + '」这条记忆？')) return;
+      const r = await (await postJSON('/api/project', { op: 'fact.del', name, key: b.dataset.factdel })).json();
+      if (r.error) return toast(r.error);
+      p.d = r;
+      renderProjSheet();
+      toast('已删除');
+    };
+  });
 }
 
 /* 在某个分组里开新对话：先开草稿会话，等后端分配 sessionId 时再写 folder */
 function newChatInFolder(name) {
   newChat();
   state.pendingFolder = name;
+  const meta = state.folderMeta[name] || {};
   $('#headTitle').textContent = '新对话 · ' + name;
-  toast('这个新对话会放进「' + name + '」', 3200);
+  applyFolderModel(name);
+  toast(meta.workspace
+    ? '这个对话在「' + name + '」，目录 ' + meta.workspace
+    : '这个对话会放进「' + name + '」，还没设项目文件夹', 3600);
+}
+
+/* 分组设了默认模型就自动切过去（切表里没有的模型就保持不动） */
+function applyFolderModel(folder) {
+  const m = folder ? (((state.folderMeta || {})[folder] || {}).model || '') : '';
+  if (!m) return;
+  const sel = $('#modelSel');
+  if ([...sel.options].some(o => o.value === m)) sel.value = m;
 }
 
 async function moveToFolder(id, folder) {
@@ -1948,6 +2254,7 @@ async function boot() {
     state.sessions = d.sessions || [];
     state.skills = d.skills || [];
     state.folders = d.folders || [];
+    state.folderMeta = d.folderMeta || {};
     renderModels();
     renderSkillCount();
     renderSessions();
@@ -1982,6 +2289,7 @@ async function selectSession(id, silent) {
   renderSessions();
   const s = state.sessions.find(x => x.id === id);
   $('#headTitle').textContent = (s && s.title) || '对话';
+  applyFolderModel((s && s.folder) || '');
   const data = await (await apiFetch('/api/session/' + encodeURIComponent(id))).json();
   const msgs = data.messages || [];
   unmountRuns();
@@ -2218,6 +2526,10 @@ async function send() {
     syncSend(); renderSessions();
   };
 
+  const curSess = state.current ? state.sessions.find(s => s.id === state.current) : null;
+  const folderName = run.folder || (curSess && curSess.folder) || '';
+  const folderWs = ((state.folderMeta || {})[folderName] || {}).workspace || '';
+
   try {
     const res = await apiFetch('/api/chat', {
       method: 'POST',
@@ -2225,7 +2537,8 @@ async function send() {
       body: JSON.stringify({
         sessionId: run.sessionId,
         message: text, model, autoApprove,
-        workspace: state.cfg.workspace
+        folder: folderName,
+        workspace: folderWs || state.cfg.workspace
       })
     });
     if (!res.ok || !res.body) {
@@ -2355,11 +2668,8 @@ $('#skillClear').onclick = () => {
 };
 
 $('#newFolderBtn').onclick = async () => {
-  const name = await askText('新建分组', '', '比如：工作、学习');
-  if (!name) return;
-  if (state.folders.includes(name)) return toast('已经有这个分组了');
-  await createFolder(name);
-  toast('已创建分组「' + name + '」');
+  const r = await createFolderFlow();
+  if (r) openProjectSheet(r.name, r.agents ? 'memory' : 'settings');
 };
 
 /* 附件 */
@@ -2460,7 +2770,27 @@ document.addEventListener('keydown', e => {
 });
 
 /* ================= 登录 / 注册 ================= */
+/* 注册能力由后端按来源判定：本机可注册，手机/外网只能登录 */
+async function applyAuthPolicy() {
+  let allow = true;
+  try {
+    const r = await fetch('/api/auth-config');
+    if (r.ok) { const d = await r.json(); allow = !!d.allow_register; }
+  } catch (e) { /* 后端异常时退回允许，登录页本身不受影响 */ }
+  state.allowRegister = allow;
+  if (allow) return;
+  const tabs = document.querySelector('.auth-tabs');
+  if (tabs) tabs.hidden = true;
+  $('#tabReg').hidden = true;
+  $('#tabLogin').hidden = true;
+  $('#authSub').textContent = '这台电脑上只能登录已有账号';
+  const foot = document.querySelector('.auth-foot');
+  if (foot) foot.textContent = '注册已关闭：手机或外网访问只能登录已有账号';
+  setAuthMode('login');
+}
+
 function setAuthMode(mode) {
+  if (mode === 'register' && state.allowRegister === false) mode = 'login';
   state.authMode = mode;
   const reg = mode === 'register';
   $('#tabLogin').classList.toggle('on', !reg);
@@ -2596,6 +2926,7 @@ async function start() {
       }
     }
   } catch (e) { /* 后端没起来也走登录页 */ }
+  await applyAuthPolicy();
   setAuthMode('login');
   showAuth();
 }

@@ -44,6 +44,7 @@ META_FILE = DATA_DIR / "meta.json"
 USERS_FILE = DATA_DIR / "users.json"
 OWNERS_FILE = DATA_DIR / "owners.json"
 FOLDERS_FILE = DATA_DIR / "folders.json"
+MEM_DIR = DATA_DIR / "memory"
 SECRET_FILE = DATA_DIR / "secret.key"
 
 TOKEN_TTL = 30 * 24 * 3600          # 登录有效期 30 天
@@ -119,27 +120,294 @@ def owner_of(sid):
 
 
 # --------------------------------------------------------------------------- #
-# 侧边栏分组（文件夹）
+# 侧边栏分组 = 项目：名字 + 工作目录 + 默认模型 + 权限档 + 独立记忆
 # --------------------------------------------------------------------------- #
+SANDBOX_LEVELS = ("", "workspace", "readonly", "unrestricted")
+
+
+def _folder_slug(name):
+    """分组名 → 记忆文件名：保留中文，去掉路径分隔符和空白。"""
+    s = re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "").strip())
+    return (s.strip("._") or "default")[:60]
+
+
+def _norm_folder(x):
+    """把一个分组条目规整成对象；老的字符串数组也能转。"""
+    if isinstance(x, str):
+        name = x.strip()[:40]
+        return {"name": name, "workspace": "", "model": "", "sandbox": ""} if name else None
+    if not isinstance(x, dict):
+        return None
+    name = str(x.get("name") or "").strip()[:40]
+    if not name:
+        return None
+    sandbox = str(x.get("sandbox") or "").strip()
+    return {
+        "name": name,
+        "workspace": str(x.get("workspace") or "").strip(),
+        "model": str(x.get("model") or "").strip()[:80],
+        "sandbox": sandbox if sandbox in SANDBOX_LEVELS else "",
+    }
+
+
 def load_folders():
+    """分组列表（对象形式），兼容旧版纯字符串。"""
     d = _read_json(FOLDERS_FILE, [])
     if not isinstance(d, list):
         return []
-    out = []
+    out, seen = [], set()
     for x in d:
-        name = str(x or "").strip()
-        if name and name not in out:
-            out.append(name)
+        f = _norm_folder(x)
+        if f and f["name"] not in seen:
+            seen.add(f["name"])
+            out.append(f)
     return out
+
+
+def folder_names(items=None):
+    return [f["name"] for f in (items if items is not None else load_folders())]
+
+
+def folder_meta_map(items=None):
+    return {f["name"]: f for f in (items if items is not None else load_folders())}
 
 
 def save_folders(items):
     with _lock:
-        _write_json(FOLDERS_FILE, list(items))
+        _write_json(FOLDERS_FILE, [f for f in (_norm_folder(x) for x in items) if f])
+
+
+def find_folder(name):
+    for f in load_folders():
+        if f["name"] == name:
+            return f
+    return None
+
+
+def _ensure_dir(raw, mkdir=False):
+    """校验/创建项目文件夹。返回 (规范化路径, 错误信息)。"""
+    raw = str(raw or "").strip()
+    if not raw:
+        return "", None
+    try:
+        p = Path(raw).expanduser()
+    except (OSError, ValueError):
+        return "", "路径不合法：%s" % raw
+    if p.is_dir():
+        return str(p), None
+    if mkdir:
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            return str(p), None
+        except OSError as e:
+            return "", "建不了这个文件夹：%s" % e
+    return "", "这个文件夹不存在：%s" % raw
+
+
+PICK_LOCK = threading.Lock()
+
+
+def pick_folder_dialog():
+    """在电脑桌面弹出选文件夹对话框（手机点也是弹在电脑上）。"""
+    if not PICK_LOCK.acquire(blocking=False):
+        return {"error": "已经有一个选择框开着，先在电脑上选完"}
+    try:
+        ps = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
+            "$d.Description = '选择项目文件夹';"
+            "$d.ShowNewFolderButton = $true;"
+            "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
+        )
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-Command", ps],
+            capture_output=True, text=True, timeout=300,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        path = "\n".join(x for x in (out.stdout or "").splitlines() if x.strip()).strip()
+        if not path:
+            return {"canceled": True}
+        return {"path": path, "canceled": False}
+    except subprocess.TimeoutExpired:
+        return {"error": "等你选文件夹太久（5 分钟），超时了"}
+    except OSError as e:
+        return {"error": "打不开选择框：%s" % e}
+    finally:
+        PICK_LOCK.release()
+
+
+# ---- 每个项目自己的记忆（agent-mini 的 memory.json 同格式）----
+def folder_memory_file(name):
+    return MEM_DIR / (_folder_slug(name) + ".json")
+
+
+def load_facts(name):
+    d = _read_json(folder_memory_file(name), [])
+    if not isinstance(d, list):
+        return []
+    out = []
+    for e in d:
+        if isinstance(e, dict) and e.get("key"):
+            out.append({"key": str(e["key"]), "value": str(e.get("value") or ""),
+                        "timestamp": str(e.get("timestamp") or "")})
+    return out
+
+
+def save_facts(name, facts):
+    MEM_DIR.mkdir(parents=True, exist_ok=True)
+    with _lock:
+        _write_json(folder_memory_file(name), facts[-1000:])
+
+
+def add_fact(name, key, value):
+    key = (key or "").strip()[:60]
+    if not key:
+        return False, "记忆的标题不能为空"
+    facts = [f for f in load_facts(name) if f["key"].strip().lower() != key.lower()]
+    facts.append({"key": key, "value": (value or "").strip()[:2000],
+                  "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    save_facts(name, facts)
+    return True, ""
+
+
+def del_fact(name, key):
+    norm = (key or "").strip().lower()
+    facts = load_facts(name)
+    kept = [f for f in facts if f["key"].strip().lower() != norm]
+    if len(kept) == len(facts):
+        return False, "没有这条记忆"
+    save_facts(name, kept)
+    return True, ""
+
+
+# ---- 项目的 AGENTS.md（agent-mini 每次运行都会读 workspace 根目录的这个文件）----
+def agents_path(name):
+    f = find_folder(name)
+    if not f or not f["workspace"]:
+        return None
+    try:
+        return Path(f["workspace"]).expanduser() / "AGENTS.md"
+    except (OSError, ValueError):
+        return None
+
+
+def read_agents(name):
+    p = agents_path(name)
+    if not p:
+        return ""
+    try:
+        return p.read_text("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def write_agents(name, text):
+    p = agents_path(name)
+    if not p:
+        return False, "先给这个分组设置项目文件夹"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text((text or "").strip() + "\n", "utf-8")
+    except OSError as e:
+        return False, "写不进去：%s" % e
+    return True, ""
+
+
+AGENTS_TEMPLATE = """# 项目约定
+
+<!-- 这个文件每次对话都会被自动读到。只写“必须遵守的规矩”，越短越管用；写完可以把这些提示删掉。 -->
+
+## 技术栈
+<!-- 例如：Python 3.13 + Flask，前端原生 JS，不要引入新框架 -->
+
+## 怎么跑
+<!-- 例如：python server.py --lan；日志在 logs/server.log -->
+
+## 代码风格
+<!-- 例如：变量 snake_case，改动集中在一处，不要顺手重构 -->
+
+## 别动这些
+<!-- 例如：data/ 目录、logs/、已经上线的接口 -->
+"""
+
+
+def ensure_agents(name):
+    """给新项目落一个带注释的 AGENTS.md 模板（已存在就不动）。"""
+    p = agents_path(name)
+    if not p:
+        return False
+    if p.exists():
+        return False
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(AGENTS_TEMPLATE, "utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def project_state(name):
+    """一个项目的完整面板数据。"""
+    meta = find_folder(name) or {"name": name, "workspace": "", "model": "", "sandbox": ""}
+    p = agents_path(name)
+    return {
+        "ok": True,
+        "meta": meta,
+        "facts": load_facts(name),
+        "agents_md": read_agents(name),
+        "agents_path": str(p) if p else "",
+    }
+
+
+def project_op(body):
+    """项目面板的读写：设置、记忆增删、AGENTS.md 保存。"""
+    op = (body.get("op") or "").strip()
+    name = (body.get("name") or "").strip()[:40]
+    if not name:
+        return {"error": "缺少分组名"}
+    if not find_folder(name):
+        return {"error": "分组不存在"}
+
+    if op == "get":
+        return project_state(name)
+
+    if op == "save":
+        items = load_folders()
+        for f in items:
+            if f["name"] != name:
+                continue
+            if "workspace" in body:
+                ws, err = _ensure_dir(body.get("workspace"), mkdir=bool(body.get("mkdir")))
+                if err:
+                    return {"error": err}
+                f["workspace"] = ws
+            if "model" in body:
+                f["model"] = str(body.get("model") or "").strip()[:80]
+            if "sandbox" in body:
+                s = str(body.get("sandbox") or "").strip()
+                f["sandbox"] = s if s in SANDBOX_LEVELS else ""
+        save_folders(items)
+        return project_state(name)
+
+    if op == "fact.add":
+        ok, err = add_fact(name, body.get("key"), body.get("value"))
+        return {"error": err} if not ok else project_state(name)
+
+    if op == "fact.del":
+        ok, err = del_fact(name, body.get("key"))
+        return {"error": err} if not ok else project_state(name)
+
+    if op == "agents.save":
+        ok, err = write_agents(name, body.get("text"))
+        return {"error": err} if not ok else project_state(name)
+
+    return {"error": "未知操作"}
 
 
 def folder_op(body):
-    """新建 / 重命名 / 删除分组；改名和删除会同步更新会话的 folder 字段。"""
+    """新建 / 改名 / 删除 / 改设置；改名和删除会同步更新会话的 folder 字段。"""
     op = (body.get("op") or "").strip()
     name = (body.get("name") or "").strip()[:40]
     items = load_folders()
@@ -147,21 +415,32 @@ def folder_op(body):
     if op == "add":
         if not name:
             return {"error": "分组名不能为空"}
-        if name in items:
-            return {"ok": True, "folders": items}
-        items.append(name)
+        if name in folder_names(items):
+            return {"ok": True, "folders": folder_names(items), "folderMeta": folder_meta_map(items)}
+        ws, err = _ensure_dir(body.get("workspace"), mkdir=bool(body.get("mkdir")))
+        if err:
+            return {"error": err}
+        items.append({"name": name, "workspace": ws,
+                      "model": str(body.get("model") or "").strip()[:80],
+                      "sandbox": str(body.get("sandbox") or "").strip()
+                      if body.get("sandbox") in SANDBOX_LEVELS else ""})
         save_folders(items)
-        return {"ok": True, "folders": items}
+        made = ensure_agents(name)
+        return {"ok": True, "folders": folder_names(items), "folderMeta": folder_meta_map(items),
+                "agentsCreated": made}
 
     if op == "rename":
         to = (body.get("to") or "").strip()[:40]
-        if name not in items:
+        names = folder_names(items)
+        if name not in names:
             return {"error": "分组不存在"}
         if not to:
             return {"error": "新名字不能为空"}
-        if to != name and to in items:
+        if to != name and to in names:
             return {"error": "已经有同名分组"}
-        items[items.index(name)] = to
+        for f in items:
+            if f["name"] == name:
+                f["name"] = to
         save_folders(items)
         with _lock:
             meta = load_meta()
@@ -169,11 +448,19 @@ def folder_op(body):
                 if (item or {}).get("folder") == name:
                     item["folder"] = to
             save_meta(meta)
-        return {"ok": True, "folders": items}
+        # 记忆文件跟着改名，否则记忆会丢
+        old_mem, new_mem = folder_memory_file(name), folder_memory_file(to)
+        if old_mem.exists() and old_mem != new_mem:
+            try:
+                new_mem.parent.mkdir(parents=True, exist_ok=True)
+                old_mem.replace(new_mem)
+            except OSError:
+                pass
+        return {"ok": True, "folders": folder_names(items), "folderMeta": folder_meta_map(items)}
 
     if op == "del":
-        if name in items:
-            items.remove(name)
+        if name in folder_names(items):
+            items = [f for f in items if f["name"] != name]
             save_folders(items)
         with _lock:
             meta = load_meta()
@@ -181,7 +468,11 @@ def folder_op(body):
                 if (item or {}).get("folder") == name:
                     item.pop("folder", None)
             save_meta(meta)
-        return {"ok": True, "folders": items}
+        try:
+            folder_memory_file(name).unlink()
+        except OSError:
+            pass
+        return {"ok": True, "folders": folder_names(items), "folderMeta": folder_meta_map(items)}
 
     return {"error": "未知操作"}
 
@@ -311,6 +602,8 @@ def read_config():
         "baseUrl": prov.get("baseUrl") or "",
         "model": prov.get("model") or prov.get("defaultModel") or "",
         "workspace": cfg.get("workspace") or str(AM_HOME / "workspace"),
+        # 默认只允许本机注册账号；公网/局域网过来的只能登录已有账号
+        "allowRemoteRegister": bool(cfg.get("allowRemoteRegister")),
     }
 
 
@@ -943,13 +1236,15 @@ class Handler(BaseHTTPRequestHandler):
         p = self.path.split("?")[0]
         if p in ("/", "/index.html"):
             return self._file(APP_DIR / "index.html", "text/html; charset=utf-8")
-        if p == "/favicon.ico":
-            self.send_response(204)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
+        if p in ("/favicon.ico", "/icon.ico"):
+            return self._file(APP_DIR / "agentmini.ico", "image/x-icon")
+        if p in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
+            return self._file(APP_DIR / "apple-touch-icon.png", "image/png")
         if p == "/api/ping":
             return self._json({"app": "agentmini", "auth": True})
+        if p == "/api/auth-config":
+            allow = self._client_is_local() or read_config()["allowRemoteRegister"]
+            return self._json({"allow_register": bool(allow)})
         if p == "/api/me":
             u = self._user()
             if not u:
@@ -992,13 +1287,33 @@ class Handler(BaseHTTPRequestHandler):
             "modelError": err,
             "sessions": sess,
             "skills": list_skills(),
-            "folders": load_folders(),
+            "folders": folder_names(),
+            "folderMeta": folder_meta_map(),
             "exe": agent_mini_exe(),
             "python": sys.version.split()[0],
         })
 
     # ---------- 注册 / 登录 / 登出 ----------
+    def _client_is_local(self):
+        """请求是否真的来自本机：来源 IP 必须是回环，且 Host 必须是 127.0.0.1/localhost。
+
+        只判 IP 不够——内网穿透/反向代理（花生壳、路由器端口映射）都是从
+        127.0.0.1 转发进来的，必须再核对 Host 才能区分"本机打开"和"手机打开"。
+        """
+        try:
+            ip = (self.client_address[0] or "").strip()
+        except Exception:
+            return False
+        if not (ip in ("127.0.0.1", "::1", "localhost") or ip.startswith("::ffff:127.")):
+            return False
+        host = (self.headers.get("Host") or "").strip().lower()
+        hostname = host.rsplit(":", 1)[0] if ":" in host and not host.endswith("]") else host
+        return hostname in ("127.0.0.1", "localhost", "[::1]")
+
     def register(self, body):
+        if not self._client_is_local() and not read_config()["allowRemoteRegister"]:
+            return self._json(
+                {"error": "注册已关闭：请在这台电脑上打开 http://127.0.0.1:8765 注册新账号"}, 403)
         name = (body.get("user") or "").strip()
         pw = body.get("password") or ""
         if not USER_NAME_RE.match(name):
@@ -1166,6 +1481,12 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/folders":
             return self._json(folder_op(body))
 
+        if p == "/api/project":
+            return self._json(project_op(body))
+
+        if p == "/api/pick-folder":
+            return self._json(pick_folder_dialog())
+
         return self._json({"error": "not found"}, 404)
 
     # ---------- 附件上传：按账号分目录，写到工作区 uploads/<账号>/ ----------
@@ -1249,8 +1570,19 @@ class Handler(BaseHTTPRequestHandler):
         model = (body.get("model") or "").strip()
         workspace = (body.get("workspace") or "").strip()
         auto_approve = bool(body.get("autoApprove", True))
+        folder = (body.get("folder") or "").strip()
+        if not folder and sid:
+            folder = str((load_meta().get(sid) or {}).get("folder") or "")
 
         cfg = read_config()
+        proj = find_folder(folder) if folder else None
+        memory_file = None
+        sandbox = ""
+        if proj:
+            workspace = proj.get("workspace") or workspace
+            model = model or proj.get("model") or ""
+            sandbox = proj.get("sandbox") or ""
+            memory_file = str(folder_memory_file(proj["name"]))
         model = model or cfg["model"]
         workspace = workspace or cfg["workspace"]
         exe = agent_mini_exe()
@@ -1272,6 +1604,10 @@ class Handler(BaseHTTPRequestHandler):
             cmd += ["--workspace", workspace]
         if auto_approve:
             cmd += ["-y"]
+        if sandbox:
+            cmd += ["--sandbox", sandbox]
+        if memory_file:
+            cmd += ["--memory", memory_file]
         cmd += ["--report", str(report)]
 
         env = os.environ.copy()

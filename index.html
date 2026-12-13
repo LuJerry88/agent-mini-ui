@@ -368,8 +368,14 @@
     color:var(--fg);font:inherit;font-size:13px;
   }
   .cmd-item.on{background:var(--bg-soft)}
-  .cmd-item b{font-weight:600;white-space:nowrap;max-width:38%;overflow:hidden;text-overflow:ellipsis}
-  .cmd-item span{opacity:.62;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
+  .cmd-item b{font-weight:600;white-space:nowrap;max-width:40%;flex:none;overflow:hidden;text-overflow:ellipsis}
+  .cmd-item span{opacity:.62;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;flex:1;min-width:0}
+  .cmd-item span:empty{display:none}
+  @media (max-width:640px){
+    .cmd-item b{max-width:36%}
+    .cmd-item i{display:none}
+    .cmd-item span{font-size:11px}
+  }
   .cmd-item i{margin-left:auto;font-style:normal;opacity:.45;font-size:11px;white-space:nowrap}
   .cmd-empty{padding:10px;font-size:12px;opacity:.6}
   .box{
@@ -1768,14 +1774,15 @@ async function ensureTree() {
 
 function skillMatches(q) {
   const s = q.trim().toLowerCase();
+  const descOf = sk => (sk.desc || sk.description || '').replace(/^[\s"'“”‘’]+/, '').trim();
   const list = state.skills.filter(sk => {
     if (!s) return true;
-    const hay = (sk.name + ' ' + (sk.description || '') + ' ' +
+    const hay = (sk.name + ' ' + descOf(sk) + ' ' +
       (sk.keywords || []).join(' ')).toLowerCase();
     return hay.indexOf(s) >= 0;
   }).slice(0, 8);
   return list.map(sk => ({
-    title: sk.name, sub: sk.description || '', tail: '技能',
+    title: sk.name, sub: descOf(sk), tail: '技能',
     act: () => {
       setSkillManual(sk.name);
       const t = $('#input');

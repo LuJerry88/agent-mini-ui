@@ -145,13 +145,28 @@ def _baidu(query: str, timeout: float) -> list[dict]:
     return parse_baidu(page)
 
 
-def search(query: str, limit: int = 5, timeout: float = 8.0) -> tuple[str, list[dict]]:
-    """中文问句先百度、英文先 Bing，另一家兜底；按 URL 去重后取前 limit 条。"""
+def search(query: str, limit: int = 5, timeout: float = 8.0,
+           token: str = "") -> tuple[str, list[dict]]:
+    """优先用自己 DeepSeek 网页账号搜；没配/失败则中文先百度、英文先 Bing。"""
+    hits: list[dict] = []
+    seen: set[str] = set()
+    if token:
+        try:
+            import dsweb
+            got, _answer = dsweb.search(query, token=token,
+                                        timeout=max(20.0, timeout * 3), limit=limit)
+            for h in got:
+                if h["url"] not in seen and len(hits) < limit:
+                    seen.add(h["url"])
+                    hits.append(h)
+            if hits:
+                return "DeepSeek", hits
+        except Exception:
+            hits, seen = [], set()
+
     deadline = time.monotonic() + timeout
     order = ("百度", "Bing") if re.search(r"[\u4e00-\u9fff]", query) else ("Bing", "百度")
-    hits: list[dict] = []
     used: list[str] = []
-    seen: set[str] = set()
     for name in order:
         left = deadline - time.monotonic()
         if left <= 1 or len(hits) >= limit:

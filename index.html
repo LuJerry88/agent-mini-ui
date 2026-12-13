@@ -747,6 +747,11 @@
         定时任务
         <span class="badge" id="schedCount">0</span>
       </button>
+      <button class="tool" id="dsBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.5 9h17M3.5 15h17M12 3c2.5 3 2.5 15 0 18M12 3c-2.5 3-2.5 15 0 18"/></svg>
+        联网搜索
+        <span class="badge" id="dsBadge">免费</span>
+      </button>
     </div>
 
     <div class="user-row" id="userRow" hidden>
@@ -902,6 +907,36 @@
       </button>
     </div>
     <div class="m-body" id="schedBody"></div>
+  </div>
+</div>
+
+<!-- 联网搜索设置 -->
+<div class="modal" id="dsLayer" hidden>
+  <div class="modal-card">
+    <div class="m-head">
+      <h3>联网搜索</h3>
+      <div class="grow"></div>
+      <button class="icon-btn" id="dsClose" title="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="m-body">
+      <p style="margin:0 0 10px;color:var(--tx2);font-size:13px;line-height:1.7">
+        默认用百度 / Bing 免费抓取，不花钱也不用登录。<br>
+        想用自己登录的 DeepSeek 网页账号搜：打开
+        <a href="https://chat.deepseek.com" target="_blank" style="color:var(--ac)">chat.deepseek.com</a>
+        → F12 → Application → Local Storage → 复制 <b>userToken</b> 的值贴到下面。
+      </p>
+      <textarea id="dsTok" rows="3" spellcheck="false" placeholder="userToken（JWT，一长串 eyJ...）"
+        style="width:100%;box-sizing:border-box;background:var(--bg2);color:var(--tx);border:1px solid var(--line);border-radius:10px;padding:10px;font:12px/1.6 ui-monospace,Menlo,Consolas,monospace;resize:vertical"></textarea>
+      <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+        <button class="btn-sm" id="dsSave">保存</button>
+        <button class="btn-sm" id="dsTest">测试搜索</button>
+        <button class="btn-sm" id="dsClear">清除（回到免费）</button>
+      </div>
+      <div id="dsState" style="margin-top:10px;font-size:13px;color:var(--tx2)">当前：免费源（百度 / Bing）</div>
+      <div id="dsOut" style="margin-top:8px;font-size:12px;color:var(--tx2);line-height:1.7;max-height:220px;overflow:auto"></div>
+    </div>
   </div>
 </div>
 
@@ -3335,6 +3370,61 @@ $('#schedNew').onclick = () => schedEdit(null);
 $('#schedLayer').addEventListener('pointerdown', e => {
   if (e.target.id === 'schedLayer') closeSched();
 });
+
+/* 联网搜索设置 */
+async function refreshDs() {
+  try {
+    const r = await (await apiFetch('/api/ds-token')).json();
+    const on = !!(r && r.set);
+    $('#dsBadge').textContent = on ? '账号' : '免费';
+    $('#dsState').innerHTML = on
+      ? '当前：DeepSeek 网页账号（' + (r.mask || '') + '），失败自动回落百度 / Bing'
+      : '当前：免费源（百度 / Bing）';
+  } catch (e) {}
+}
+$('#dsBtn').onclick = () => { $('#dsLayer').hidden = false; refreshDs(); };
+$('#dsClose').onclick = () => { $('#dsLayer').hidden = true; };
+$('#dsLayer').addEventListener('pointerdown', e => {
+  if (e.target.id === 'dsLayer') $('#dsLayer').hidden = true;
+});
+$('#dsSave').onclick = async () => {
+  const token = $('#dsTok').value.trim();
+  const r = await (await postJSON('/api/ds-token', { token })).json();
+  if (r && r.error) return toast(r.error);
+  $('#dsTok').value = '';
+  toast(r.set ? '已保存，自动联网优先用 DeepSeek 账号' : '已清除，回到免费源');
+  refreshDs();
+};
+$('#dsClear').onclick = async () => {
+  await postJSON('/api/ds-token', { token: '' });
+  toast('已清除，回到免费源');
+  refreshDs();
+};
+$('#dsTest').onclick = async () => {
+  const btn = $('#dsTest');
+  btn.disabled = true;
+  $('#dsOut').textContent = '搜索中…（要解一次 PoW，通常 3～8 秒）';
+  try {
+    const r = await (await postJSON('/api/ds-test', { query: '宿迁今天天气' })).json();
+    if (!r || !r.ok) {
+      $('#dsOut').innerHTML = '<span style="color:#f87171">失败：' +
+        ((r && r.error) || '未知错误') + '</span>';
+    } else {
+      const lines = ['<b>耗时 ' + r.elapsed + 's，结果 ' + (r.results || []).length + ' 条</b>'];
+      (r.results || []).forEach((x, i) => {
+        lines.push((i + 1) + '. <a href="' + x.url + '" target="_blank" style="color:var(--ac)">' +
+          (x.title || x.url) + '</a>');
+      });
+      if (r.answer) lines.push('<span style="opacity:.7">回答片段：' + r.answer.slice(0, 120) + '…</span>');
+      $('#dsOut').innerHTML = lines.join('<br>');
+    }
+  } catch (e) {
+    $('#dsOut').textContent = '失败：' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+};
+setTimeout(refreshDs, 1200);
 
 $('#newFolderBtn').onclick = async () => {
   const r = await createFolderFlow();

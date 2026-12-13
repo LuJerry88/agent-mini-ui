@@ -2251,6 +2251,16 @@ class Handler(BaseHTTPRequestHandler):
             if not u:
                 return
             return self._bootstrap(u)
+        if p == "/api/ds-token":
+            u = self._need_auth()
+            if not u:
+                return
+            try:
+                import dsweb
+                tok = dsweb.load_token()
+                return self._json({"set": bool(tok), "mask": dsweb.mask_token(tok)})
+            except Exception as e:
+                return self._json({"set": False, "mask": "", "error": str(e)})
         if p.startswith("/api/session/"):
             u = self._need_auth()
             if not u:
@@ -2438,6 +2448,38 @@ class Handler(BaseHTTPRequestHandler):
             models, err = list_models()
             return self._json({"models": models, "error": err})
 
+        if p == "/api/ds-token":
+            u = self._need_auth()
+            if not u:
+                return
+            tok = (body.get("token") or "").strip()
+            try:
+                import dsweb
+                saved = dsweb.save_token(tok)
+                return self._json({"ok": True, "set": bool(saved),
+                                   "mask": dsweb.mask_token(saved)})
+            except Exception as e:
+                return self._json({"error": "保存失败：%s" % e}, 500)
+
+        if p == "/api/ds-test":
+            u = self._need_auth()
+            if not u:
+                return
+            q = (body.get("query") or "").strip() or "今天有什么新闻"
+            t0 = time.time()
+            try:
+                import dsweb
+                tok = dsweb.load_token()
+                if not tok:
+                    return self._json({"ok": False, "error": "还没填 userToken"}, 400)
+                res, ans = dsweb.search(q, token=tok, timeout=60, limit=8)
+                return self._json({"ok": True, "elapsed": round(time.time() - t0, 1),
+                                   "results": res, "answer": ans[:600]})
+            except Exception as e:
+                return self._json({"ok": False,
+                                   "elapsed": round(time.time() - t0, 1),
+                                   "error": str(e)})
+
         if p == "/api/skills":
             return self._json(list_skills())
 
@@ -2617,7 +2659,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 from websearch import needs_web, search, build_query
                 if needs_web(message):
-                    web_source, web_hits = search(build_query(message), limit=5, timeout=8)
+                    ds_token = ""
+                    try:
+                        import dsweb
+                        ds_token = dsweb.load_token()
+                    except Exception:
+                        ds_token = ""
+                    web_source, web_hits = search(build_query(message), limit=5,
+                                                  timeout=8, token=ds_token)
             except Exception:
                 web_source, web_hits = "", []
         prompt = message

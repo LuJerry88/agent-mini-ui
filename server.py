@@ -1194,6 +1194,7 @@ def _sched_view(t, runs):
     out = dict(t)
     out["runs"] = (runs.get(t.get("id")) or [])[:8]
     out["scheduleText"] = schedule_text(t.get("schedule") or {})
+    out["stepCount"] = len(norm_steps(t))
     return out
 
 
@@ -1239,8 +1240,63 @@ def _sched_close_run(tid, started, **patch):
         save_sched_runs(runs)
 
 
+def norm_steps(task):
+    """把任务归一成步骤数组；老任务（只有 prompt）当成一步。"""
+    out = []
+    for raw in (task.get("steps") or []):
+        if not isinstance(raw, dict):
+            continue
+        sk = (raw.get("skill") or "").strip()
+        text = (raw.get("prompt") or "").strip()
+        if not sk and not text:
+            continue
+        out.append({
+            "skill": sk,
+            "prompt": text,
+            "onError": "continue" if (raw.get("onError") == "continue") else "stop",
+        })
+    if not out:
+        out = [{"skill": "", "prompt": (task.get("prompt") or "").strip(), "onError": "stop"}]
+    return out
+
+
+def skill_by_name(name):
+    """按技能名找技能（大小写不敏感，也认目录名和文件名）。"""
+    name = (name or "").strip()
+    if not name:
+        return None
+    low = name.lower()
+    for s in list_skills():
+        cands = [s.get("name") or "",
+                 Path(s.get("file") or "").stem,
+                 Path(s.get("dir") or "").name]
+        for c in cands:
+            if c and c.lower() == low:
+                return s
+    return None
+
+
+def compose_step(skill, text, prev, idx, total):
+    """拼一步的消息：有技能就注入 SKILL.md，{{prev}} 换成上一步输出。"""
+    text = (text or "").strip()
+    if "{{prev}}" in text:
+        text = text.replace("{{prev}}", (prev[-6000:] if prev else "（上一步没有输出）"))
+    if skill:
+        body = (skill.get("prompt") or skill.get("content") or "").strip()[:24000]
+        head = "【技能：%s】请严格按以下技能说明执行，不要跳过步骤。\n\n" % skill.get("name")
+        if "$ARGUMENTS" in body or "{{args}}" in body:
+            arg = text or "（按当前上下文处理）"
+            msg = head + body.replace("$ARGUMENTS", arg).replace("{{args}}", arg)
+        else:
+            msg = head + body + "\n\n——————\n" + (text or "按上面的技能说明处理当前任务。")
+    else:
+        msg = text or "（空步骤）"
+    return msg + ("\n\n（定时任务第 %d/%d 步：直接执行并给出结果，不要反问，也不要等待确认。）"
+                  % (idx, total))
+
+
 def _sched_execute(task):
-    """跑一次任务：新会话、按分组的工作区/模型/记忆执行，结果写回会话列表。"""
+    """跑一次任务：新会话、按分组的工作区/模型/记忆，按步骤顺序执行。"""
     started = time.time()
     tid = task.get("id") or ""
     owner = task.get("owner") or first_user()
@@ -1252,9 +1308,12 @@ def _sched_execute(task):
     memory = str(folder_memory_file(proj["name"])) if proj else None
     exe = agent_mini_exe()
     sid = uuid.uuid4().hex[:16]
+    steps = norm_steps(task)
+    total = len(steps)
 
     _sched_add_run(tid, {"at": started, "status": "running", "session": sid,
-                         "seconds": 0, "error": "", "reply": ""})
+                         "seconds": 0, "error": "", "reply": "",
+                         "stepTotal": total, "steps": []})
     _sched_update(tid, lastStatus="running", lastRunAt=started)
 
     if not exe:
@@ -1262,50 +1321,103 @@ def _sched_execute(task):
         _sched_update(tid, lastStatus="err", lastError="找不到 agent-mini 可执行文件")
         return
 
-    msg = (task.get("prompt") or "").strip() or "（空任务）"
-    msg += "\n\n（这是定时任务自动触发：直接执行并给出结果，不要反问，也不要等待确认。）"
-    report = REPORT_DIR / ("sched_%s.json" % sid)
-    cmd = [exe, "chat", "-m", msg, "-s", sid, "--provider", cfg["provider"],
-           "--model", model, "--workspace", ws, "-y", "--report", str(report)]
-    if sandbox:
-        cmd += ["--sandbox", sandbox]
-    if memory:
-        cmd += ["--memory", memory]
     env = os.environ.copy()
     env.pop("PYTHONNOUSERSITE", None)
     env.pop("PYTHONPATH", None)
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
 
-    error = ""
-    out = ""
-    try:
-        p = subprocess.run(
-            cmd, cwd=str(AM_HOME), env=env,
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=1800, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        out = (p.stdout or "").strip()
-        if p.returncode != 0:
-            error = ((p.stderr or p.stdout or "").strip() or ("退出码 %s" % p.returncode))[-800:]
-    except subprocess.TimeoutExpired:
-        error = "执行超时（30 分钟）"
-    except OSError as e:
-        error = "启动失败：%s" % e
+    prev = ""
+    last_reply = ""
+    results = []
+    first_error = ""
+    stopped_at = 0
+    for i, st in enumerate(steps, 1):
+        t0 = time.time()
+        skill = skill_by_name(st["skill"]) if st["skill"] else None
+        if st["skill"] and not skill:
+            results.append({"index": i, "skill": st["skill"], "prompt": st["prompt"][:200],
+                            "status": "err", "seconds": 0, "error": "技能不存在：" + st["skill"],
+                            "reply": ""})
+            first_error = first_error or ("第 %d 步技能不存在：%s" % (i, st["skill"]))
+            stopped_at = i
+            if st["onError"] != "continue":
+                break
+            continue
 
-    data = {}
-    if report.exists():
-        try:
-            data = json.loads(report.read_text("utf-8"))
-        except Exception:
-            data = {}
-        try:
-            report.unlink()
-        except OSError:
-            pass
+        msg = compose_step(skill, st["prompt"], prev, i, total)
+        report = REPORT_DIR / ("sched_%s_s%d.json" % (sid, i))
+        cmd = [exe, "chat", "-m", msg, "-s", sid, "--provider", cfg["provider"],
+               "--model", model, "--workspace", ws, "-y", "--report", str(report)]
+        if sandbox:
+            cmd += ["--sandbox", sandbox]
+        if memory:
+            cmd += ["--memory", memory]
 
-    reply = str(data.get("reply") or "").strip() or out[-4000:]
-    ok = bool(reply) and not error
+        error = ""
+        out = ""
+        try:
+            p = subprocess.run(
+                cmd, cwd=str(AM_HOME), env=env,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=1800, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            out = (p.stdout or "").strip()
+            if p.returncode != 0:
+                error = ((p.stderr or p.stdout or "").strip()
+                         or ("退出码 %s" % p.returncode))[-800:]
+        except subprocess.TimeoutExpired:
+            error = "执行超时（30 分钟）"
+        except OSError as e:
+            error = "启动失败：%s" % e
+
+        data = {}
+        if report.exists():
+            try:
+                data = json.loads(report.read_text("utf-8"))
+            except Exception:
+                data = {}
+            try:
+                report.unlink()
+            except OSError:
+                pass
+        reply = str(data.get("reply") or "").strip() or out[-4000:]
+        step_ok = bool(reply) and not error
+
+        results.append({
+            "index": i,
+            "skill": st["skill"],
+            "prompt": st["prompt"][:200],
+            "status": "ok" if step_ok else "err",
+            "seconds": round(time.time() - t0, 1),
+            "error": error[:400],
+            "reply": reply[:400],
+        })
+        prev = reply or prev
+        last_reply = reply or last_reply
+        if step_ok:
+            continue
+
+        first_error = first_error or ("第 %d 步失败：%s" % (i, error or "没有输出"))
+        stopped_at = i
+        if st["onError"] != "continue":
+            break
+
+    # 没轮到的步骤标成 skipped
+    done = {r["index"] for r in results}
+    for i in range(1, total + 1):
+        if i not in done:
+            results.append({"index": i, "skill": steps[i - 1]["skill"],
+                            "prompt": steps[i - 1]["prompt"][:200],
+                            "status": "skip", "seconds": 0, "error": "", "reply": ""})
+    results.sort(key=lambda r: r["index"])
+
+    ran_ok = [r for r in results if r["status"] == "ok"]
+    failed = [r for r in results if r["status"] == "err"]
+    skipped = [r for r in results if r["status"] == "skip"]
+    ok = bool(ran_ok) and not failed and not skipped
+    error = first_error if (failed or skipped) else ""
+
     seconds = round(time.time() - started, 1)
     if sid:
         set_owner(sid, owner)
@@ -1317,7 +1429,7 @@ def _sched_execute(task):
             "workspace": ws,
         })
     _sched_close_run(tid, started, status="ok" if ok else "err", seconds=seconds,
-                     error=error, reply=reply[:600])
+                     error=error[:600], reply=(last_reply or "")[:600], steps=results)
     next_ts = sched_next(task.get("schedule") or {})
     _sched_update(
         tid,
@@ -1371,11 +1483,31 @@ def _sched_loop():
 def sched_save(body, user):
     raw = body.get("task") or {}
     name = (raw.get("name") or "").strip()[:40]
-    prompt = (raw.get("prompt") or "").strip()
     if not name:
         return {"error": "任务名不能为空"}
-    if not prompt:
-        return {"error": "提示词不能为空"}
+    steps = []
+    raw_steps = raw.get("steps")
+    if isinstance(raw_steps, list):
+        for s in raw_steps[:20]:
+            if not isinstance(s, dict):
+                continue
+            sk = (s.get("skill") or "").strip()[:80]
+            text = (s.get("prompt") or "").strip()
+            if not sk and not text:
+                continue
+            if sk and not skill_by_name(sk):
+                return {"error": "技能不存在：%s" % sk}
+            steps.append({
+                "skill": sk,
+                "prompt": text,
+                "onError": "continue" if (s.get("onError") == "continue") else "stop",
+            })
+    if not steps:
+        prompt = (raw.get("prompt") or "").strip()
+        if not prompt:
+            return {"error": "至少写一步提示词"}
+        steps = [{"skill": "", "prompt": prompt, "onError": "stop"}]
+    prompt = steps[0]["prompt"] or ("技能：%s" % steps[0]["skill"])
     sched_raw = raw.get("schedule") or {}
     kind = sched_raw.get("type")
     if kind not in SCHED_TYPES:
@@ -1425,6 +1557,7 @@ def sched_save(body, user):
         target.update({
             "name": name,
             "prompt": prompt,
+            "steps": steps,
             "folder": folder,
             "model": (raw.get("model") or "").strip(),
             "enabled": enabled,

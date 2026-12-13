@@ -811,6 +811,9 @@
           <label class="appr" title="关闭后 agent-mini 会询问是否执行工具，但网页无法回答，可能卡住">
             <input type="checkbox" id="autoApprove" checked> 自动批准工具调用
           </label>
+          <label class="appr" title="问题里有“最新 / 今天 / 价格 / 天气”等词时，先抓 5 条搜索结果再作答">
+            <input type="checkbox" id="webAuto" checked> 联网
+          </label>
           <span class="ws" id="wsLabel"></span>
         </div>
       </div>
@@ -2751,6 +2754,7 @@ async function send() {
   const text = composeMessage(typed);
   const model = $('#modelSel').value || state.cfg.model;
   const autoApprove = $('#autoApprove').checked;
+  const webAuto = $('#webAuto').checked;
 
   const key = viewKey();
   const run = {
@@ -2869,7 +2873,7 @@ async function send() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sessionId: run.sessionId,
-        message: text, model, autoApprove,
+        message: text, model, autoApprove, webAuto,
         folder: folderName,
         workspace: folderWs || state.cfg.workspace
       })
@@ -3628,6 +3632,13 @@ async function start() {
   try { state.theme = localStorage.getItem('am_theme') || 'light'; } catch (e) {}
   applyTheme(state.theme === 'dark' ? 'dark' : 'light');
   try { if (localStorage.getItem('am_side') === '0') setSidebar(false); } catch (e) {}
+  const webBox = $('#webAuto');
+  if (webBox) {
+    try { webBox.checked = localStorage.getItem('am_web') !== '0'; } catch (e) {}
+    webBox.addEventListener('change', () => {
+      try { localStorage.setItem('am_web', webBox.checked ? '1' : '0'); } catch (e) {}
+    });
+  }
   renderAttach();
   renderSkillBar();
 

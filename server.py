@@ -2823,6 +2823,12 @@ def main():
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
     try:
+        from webpatch import ensure as ensure_web_patch
+        wpath, wstat = ensure_web_patch()
+        print("  联网补丁：%s%s" % (wstat, ("（%s）" % wpath) if wpath else ""))
+    except Exception as e:      # noqa: BLE001
+        print("  联网补丁：检查失败 %s" % e)
+    try:
         sched_start()
     except Exception:
         pass

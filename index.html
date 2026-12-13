@@ -747,6 +747,10 @@
         定时任务
         <span class="badge" id="schedCount">0</span>
       </button>
+      <button class="tool" id="webBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 3 2.6 15 0 18M12 3c-2.6 3-2.6 15 0 18"/></svg>
+        联网设置
+      </button>
     </div>
 
     <div class="user-row" id="userRow" hidden>
@@ -902,6 +906,29 @@
       </button>
     </div>
     <div class="m-body" id="schedBody"></div>
+  </div>
+</div>
+
+<!-- 联网设置 -->
+<div class="modal" id="webLayer" hidden>
+  <div class="modal-card">
+    <div class="m-head">
+      <h3>联网设置</h3>
+      <div class="grow"></div>
+      <button class="icon-btn" id="webClose" title="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="m-body">
+      <p class="hint" style="margin:0 0 6px">留空时用免费的 Bing / 百度抓取；填了 DeepSeek API key 就优先走官方搜索接口（按量计费，key 只存在本机 <code>data/search.json</code>）。</p>
+      <input id="webKey" type="password" autocomplete="off" placeholder="sk-..."
+             style="width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:9px;background:var(--bg-soft);margin:8px 0 12px">
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="btn-sm" id="webSave">保存</button>
+        <button class="btn-sm" id="webClear">清除</button>
+        <span class="hint" id="webState"></span>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -3335,6 +3362,59 @@ $('#schedNew').onclick = () => schedEdit(null);
 $('#schedLayer').addEventListener('pointerdown', e => {
   if (e.target.id === 'schedLayer') closeSched();
 });
+
+/* ---------- 联网设置（DeepSeek 搜索 key） ---------- */
+function webState(text) { $('#webState').textContent = text || ''; }
+
+async function openWebSettings() {
+  $('#webLayer').hidden = false;
+  $('#webKey').value = '';
+  webState('读取中…');
+  try {
+    const d = await (await apiFetch('/api/search-settings')).json();
+    webState(d.deepseek ? '已配置：' + d.mask + '（优先走 DeepSeek 搜索）' : '未配置：正在用 Bing / 百度免费抓取');
+  } catch (e) {
+    webState('读取失败：' + e.message);
+  }
+}
+
+function closeWebSettings() { $('#webLayer').hidden = true; }
+
+$('#webBtn').onclick = openWebSettings;
+$('#webClose').onclick = closeWebSettings;
+$('#webLayer').addEventListener('pointerdown', e => {
+  if (e.target.id === 'webLayer') closeWebSettings();
+});
+
+$('#webSave').onclick = async () => {
+  const key = $('#webKey').value.trim();
+  if (!key) return toast('先把 key 粘进来');
+  try {
+    const d = await (await apiFetch('/api/search-settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key })
+    })).json();
+    if (d.error) return toast(d.error);
+    $('#webKey').value = '';
+    webState('已保存：' + d.mask + '（优先走 DeepSeek 搜索）');
+    toast('已保存，下一条消息就生效');
+  } catch (e) {
+    toast('保存失败：' + e.message);
+  }
+};
+
+$('#webClear').onclick = async () => {
+  try {
+    await apiFetch('/api/search-settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: '' })
+    });
+    webState('已清除：回到 Bing / 百度免费抓取');
+    toast('已清除');
+  } catch (e) {
+    toast('清除失败：' + e.message);
+  }
+};
 
 $('#newFolderBtn').onclick = async () => {
   const r = await createFolderFlow();

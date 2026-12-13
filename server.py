@@ -47,6 +47,7 @@ OWNERS_FILE = DATA_DIR / "owners.json"
 FOLDERS_FILE = DATA_DIR / "folders.json"
 MEM_DIR = DATA_DIR / "memory"
 SECRET_FILE = DATA_DIR / "secret.key"
+SEARCH_FILE = DATA_DIR / "search.json"
 
 TOKEN_TTL = 30 * 24 * 3600          # 登录有效期 30 天
 PBKDF2_ROUNDS = 200_000
@@ -1039,6 +1040,31 @@ def agent_mini_exe():
     if exe:
         return exe
     return _store_python_exe()
+
+
+# ---------- 联网搜索设置（DeepSeek 官方 Search API 的 key，可选） ----------
+def load_search_key():
+    """返回 DeepSeek API key；没配就是空串，搜索走 Bing/百度免费抓取。"""
+    try:
+        return (json.loads(SEARCH_FILE.read_text("utf-8")).get("deepseekKey") or "").strip()
+    except Exception:
+        return ""
+
+
+def save_search_key(key):
+    data = {}
+    if SEARCH_FILE.exists():
+        try:
+            data = json.loads(SEARCH_FILE.read_text("utf-8"))
+        except Exception:
+            data = {}
+    data["deepseekKey"] = (key or "").strip()
+    SEARCH_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    return data["deepseekKey"]
+
+
+def mask_key(key):
+    return "" if not key else key[:3] + "…" + key[-4:]
 
 
 # --------------------------------------------------------------------------- #
@@ -2251,6 +2277,12 @@ class Handler(BaseHTTPRequestHandler):
             if not u:
                 return
             return self._bootstrap(u)
+        if p == "/api/search-settings":
+            u = self._need_auth()
+            if not u:
+                return
+            key = load_search_key()
+            return self._json({"deepseek": bool(key), "mask": mask_key(key)})
         if p.startswith("/api/session/"):
             u = self._need_auth()
             if not u:
@@ -2441,6 +2473,13 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/skills":
             return self._json(list_skills())
 
+        if p == "/api/search-settings":
+            key = (body.get("key") or "").strip()
+            if key and not key.startswith("sk-"):
+                return self._json({"error": "DeepSeek 的 key 一般以 sk- 开头，确认一下"}, 400)
+            saved = save_search_key(key)
+            return self._json({"ok": True, "deepseek": bool(saved), "mask": mask_key(saved)})
+
         if p == "/api/skills/install":
             try:
                 local = (body.get("local") or "").strip()
@@ -2613,11 +2652,13 @@ class Handler(BaseHTTPRequestHandler):
                                  allow_abs=self._client_is_local())
         # 自动联网：用户问的是"最新/今天/价格"这类，先抓一次再交给模型。
         web_source, web_hits = "", []
+        search_key = load_search_key()
         if body.get("webAuto", True):
             try:
                 from websearch import needs_web, search, build_query
                 if needs_web(message):
-                    web_source, web_hits = search(build_query(message), limit=5, timeout=8)
+                    web_source, web_hits = search(build_query(message), limit=5,
+                                                  timeout=10, key=search_key)
             except Exception:
                 web_source, web_hits = "", []
         prompt = message
@@ -2650,6 +2691,8 @@ class Handler(BaseHTTPRequestHandler):
         env.pop("PYTHONPATH", None)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
+        if search_key:
+            env["DEEPSEEK_API_KEY"] = search_key
 
         # SSE 头
         self.send_response(200)

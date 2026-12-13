@@ -54,6 +54,34 @@ def parse_bing(page: str) -> list[dict[str, str]]:
     return out[:8]
 
 
+async def _search_deepseek(client, query: str):
+    """DeepSeek 官方 Search API（需要环境变量 DEEPSEEK_API_KEY）。"""
+    import os
+
+    key = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+    if not key:
+        return "no key", []
+    resp = await client.post(
+        "https://api.deepseek.com/v1/tools/search",
+        json={"query": query[:128], "count": 8, "need_content": False},
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+        timeout=20,
+    )
+    if resp.status_code >= 400:
+        return "HTTP %d" % resp.status_code, []
+    out = []
+    for r in (resp.json().get("results") or []):
+        url = r.get("url") or ""
+        if not url:
+            continue
+        out.append({
+            "title": (r.get("title") or url).strip(),
+            "url": url,
+            "snippet": re.sub(r"\\s+", " ", r.get("summary") or r.get("snippet") or "")[:200],
+        })
+    return "", out[:8]
+
+
 async def _search_bing(client, query: str):
     """Bing 中国站，国内可直连。"""
     resp = await client.get(
@@ -116,7 +144,19 @@ async def _search_baidu(client, query: str):
 
 '''
 
-CALLS = '''    # === agentmini-ui patch: 国内可用的搜索源（Bing 中国站 / 百度） ===
+CALLS = '''    # === agentmini-ui patch: 国内可用的搜索源（DeepSeek / Bing 中国站 / 百度） ===
+    try:
+        why, results = await _search_deepseek(client, query)
+        if results:
+            return untrusted("web_search", "\\n\\n".join(
+                f"{r['title']}\\n{r['url']}" + (f"\\n{r['snippet']}" if r["snippet"] else "")
+                for r in results
+            ))
+        if why and why != "no key":
+            failures.append("api.deepseek.com: " + why)
+    except httpx.HTTPError as e:
+        failures.append("api.deepseek.com: %s" % type(e).__name__)
+
     try:
         why, results = await _search_bing(client, query)
         if results:

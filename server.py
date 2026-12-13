@@ -453,7 +453,29 @@ SNIP_PS = r"""$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition 'using System.Runtime.InteropServices; public class DpiAw { [DllImport("user32.dll")] public static extern bool SetProcessDPIAware(); }'
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public class SnipWin {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  public static string Cls(IntPtr h) { var b = new StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
+}
+'@
 [DpiAw]::SetProcessDPIAware() | Out-Null
+$target = [IntPtr]::Zero
+$fg = [SnipWin]::GetForegroundWindow()
+if ($fg -ne [IntPtr]::Zero) {
+  $cls = [SnipWin]::Cls($fg)
+  if ($cls -notmatch 'Progman|WorkerW|Shell_TrayWnd') { $target = $fg }
+}
+if ($target -ne [IntPtr]::Zero) {
+  [SnipWin]::ShowWindow($target, 6) | Out-Null
+  Start-Sleep -Milliseconds 500
+}
 $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
 $bmp = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
 $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -539,6 +561,10 @@ if ($env:AM_SNIP_TEST -eq '1') {
   $script:tm.Start()
 }
 $f.ShowDialog() | Out-Null
+if ($target -ne [IntPtr]::Zero) {
+  [SnipWin]::ShowWindow($target, 9) | Out-Null
+  [SnipWin]::SetForegroundWindow($target) | Out-Null
+}
 if ($script:sel.Width -gt 8 -and $script:sel.Height -gt 8) {
   $crop = $script:bmp.Clone($script:sel, $script:bmp.PixelFormat)
   $crop.Save('__DEST__', [System.Drawing.Imaging.ImageFormat]::Png)

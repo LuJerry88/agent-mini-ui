@@ -2831,12 +2831,12 @@ class Handler(BaseHTTPRequestHandler):
 
         RUNS[run_id] = (proc, user)
         emit({"type": "start", "runId": run_id, "model": model, "workspace": workspace})
-        if model == DS_MODEL:
-            emit({"type": "log", "kind": "text", "name": "",
-                  "text": "🤖 DeepSeek 网页账号回答（不调用工具）"})
         if web_hits:
-            emit({"type": "log", "kind": "text",
-                  "text": "🌐 自动联网 %s · %d 条" % (web_source, len(web_hits)), "name": ""})
+            emit({"type": "log", "kind": "text", "name": "",
+                  "text": "🌐 已联网 · %s · %d 条" % (web_source or "未知源", len(web_hits))})
+        else:
+            emit({"type": "log", "kind": "text", "name": "",
+                  "text": "📴 未联网"})
 
         tools = []
         buf_text = []

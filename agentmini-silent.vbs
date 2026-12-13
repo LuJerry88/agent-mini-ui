@@ -3,7 +3,7 @@
 ' Otherwise start pythonw hidden, wait for the port, then open the browser.
 Option Explicit
 
-Dim sh, fso, base, logDir, pyw, cmd, i, ok
+Dim sh, fso, base, logDir, pyw, cmd, i, ok, noBrowser
 
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
@@ -12,6 +12,11 @@ base = fso.GetParentFolderName(WScript.ScriptFullName)
 logDir = base & "\logs"
 If Not fso.FolderExists(logDir) Then fso.CreateFolder(logDir)
 
+noBrowser = False
+For i = 0 To WScript.Arguments.Count - 1
+  If LCase(WScript.Arguments(i)) = "--no-browser" Then noBrowser = True
+Next
+
 Function PortOpen()
   Dim rc
   rc = sh.Run("cmd /c netstat -an | findstr /C:"":8765 "" | findstr /C:""LISTENING"" >nul 2>&1", 0, True)
@@ -19,7 +24,7 @@ Function PortOpen()
 End Function
 
 If PortOpen() Then
-  sh.Run "http://127.0.0.1:8765/", 1, False
+  If Not noBrowser Then sh.Run "http://127.0.0.1:8765/", 1, False
   WScript.Quit 0
 End If
 
@@ -40,7 +45,7 @@ For i = 1 To 40
 Next
 
 If ok Then
-  sh.Run "http://127.0.0.1:8765/", 1, False
+  If Not noBrowser Then sh.Run "http://127.0.0.1:8765/", 1, False
 Else
   MsgBox "Agent Mini failed to start." & vbCrLf & vbCrLf & _
          "Log: " & logDir & "\server.log" & vbCrLf & _

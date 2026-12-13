@@ -30,6 +30,7 @@ import time
 import uuid
 import webbrowser
 import zipfile
+import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1003,6 +1004,442 @@ def agent_mini_exe():
     return _store_python_exe()
 
 
+# --------------------------------------------------------------------------- #
+# 定时任务（参考 APScheduler 的触发器 / croniter 的 cron 解析，自己实现，不加依赖）
+# --------------------------------------------------------------------------- #
+SCHED_FILE = DATA_DIR / "schedules.json"
+SCHED_RUN_FILE = DATA_DIR / "sched_runs.json"
+SCHED_LOCK = threading.Lock()
+SCHED_RUNNING = set()
+SCHED_TICK = 15
+SCHED_TYPES = ("interval", "daily", "weekly", "cron")
+WEEK_NAMES = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+
+def _read_json(path, default):
+    try:
+        if path.exists():
+            return json.loads(path.read_text("utf-8"))
+    except Exception:
+        pass
+    return default
+
+
+def load_schedules():
+    d = _read_json(SCHED_FILE, [])
+    return d if isinstance(d, list) else []
+
+
+def save_schedules(items):
+    _write_json(SCHED_FILE, items)
+
+
+def load_sched_runs():
+    d = _read_json(SCHED_RUN_FILE, {})
+    return d if isinstance(d, dict) else {}
+
+
+def save_sched_runs(d):
+    _write_json(SCHED_RUN_FILE, d)
+
+
+def _parse_hm(s):
+    try:
+        hh, mm = str(s).split(":")[:2]
+        return max(0, min(23, int(hh))), max(0, min(59, int(mm)))
+    except Exception:
+        return 9, 0
+
+
+def schedule_text(s):
+    kind = (s or {}).get("type")
+    if kind == "interval":
+        m = int(s.get("minutes") or 0)
+        if m >= 60 and m % 60 == 0:
+            return "每 %d 小时" % (m // 60)
+        return "每 %d 分钟" % m
+    if kind == "daily":
+        return "每天 %s" % (s.get("time") or "09:00")
+    if kind == "weekly":
+        wd = int(s.get("weekday") or 1)
+        return "每%s %s" % (WEEK_NAMES[max(0, min(6, wd - 1))], s.get("time") or "09:00")
+    if kind == "cron":
+        return "cron %s" % (s.get("expr") or "")
+    return "未设置"
+
+
+def _cron_field(field, val, lo, hi):
+    for part in str(field).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        step = 1
+        if "/" in part:
+            part, sp = part.split("/", 1)
+            try:
+                step = max(1, int(sp))
+            except ValueError:
+                return False
+            part = part.strip()
+        if part == "*":
+            start, end = lo, hi
+        elif "-" in part:
+            a, _, b = part.partition("-")
+            try:
+                start, end = int(a), int(b)
+            except ValueError:
+                return False
+        else:
+            try:
+                start = end = int(part)
+            except ValueError:
+                return False
+        if start <= val <= end and (val - start) % step == 0:
+            return True
+    return False
+
+
+def cron_match(expr, dt):
+    parts = str(expr).split()
+    if len(parts) != 5:
+        return False
+    mi, ho, dom, mon, dow = parts
+    if not _cron_field(mi, dt.minute, 0, 59):
+        return False
+    if not _cron_field(ho, dt.hour, 0, 23):
+        return False
+    if not _cron_field(dom, dt.day, 1, 31):
+        return False
+    if not _cron_field(mon, dt.month, 1, 12):
+        return False
+    cron_dow = (dt.weekday() + 1) % 7          # 周一=1 … 周日=0
+    return _cron_field(dow, cron_dow, 0, 6)
+
+
+def sched_next(schedule, after=None):
+    """算下一次触发时间戳；算不出来返回 0。"""
+    s = schedule or {}
+    kind = s.get("type")
+    now_ts = time.time() if after is None else float(after)
+    now = datetime.datetime.fromtimestamp(now_ts)
+    if kind == "interval":
+        mins = max(1, int(s.get("minutes") or 60))
+        return now_ts + mins * 60
+    if kind == "daily":
+        hh, mm = _parse_hm(s.get("time") or "09:00")
+        cand = now.replace(hour=hh, minute=0, second=0, microsecond=0) + datetime.timedelta(minutes=mm)
+        if cand <= now:
+            cand += datetime.timedelta(days=1)
+        return cand.timestamp()
+    if kind == "weekly":
+        hh, mm = _parse_hm(s.get("time") or "09:00")
+        want = max(1, min(7, int(s.get("weekday") or 1)))
+        cand = now.replace(hour=hh, minute=0, second=0, microsecond=0) + datetime.timedelta(minutes=mm)
+        for _ in range(9):
+            if cand > now and cand.isoweekday() == want:
+                return cand.timestamp()
+            cand += datetime.timedelta(days=1)
+        return 0
+    if kind == "cron":
+        expr = (s.get("expr") or "").strip()
+        if len(expr.split()) != 5:
+            return 0
+        t = now.replace(second=0, microsecond=0) + datetime.timedelta(minutes=1)
+        for _ in range(60 * 24 * 366):
+            if cron_match(expr, t):
+                return t.timestamp()
+            t += datetime.timedelta(minutes=1)
+        return 0
+    return 0
+
+
+def _sched_view(t, runs):
+    out = dict(t)
+    out["runs"] = (runs.get(t.get("id")) or [])[:8]
+    out["scheduleText"] = schedule_text(t.get("schedule") or {})
+    return out
+
+
+def list_schedules(user):
+    runs = load_sched_runs()
+    items = [t for t in load_schedules() if (t.get("owner") or "") == user]
+    items.sort(key=lambda x: (0 if x.get("enabled") else 1, str(x.get("name") or "")))
+    return {"tasks": [_sched_view(t, runs) for t in items]}
+
+
+def _sched_update(tid, **patch):
+    with SCHED_LOCK:
+        items = load_schedules()
+        found = None
+        for t in items:
+            if t.get("id") == tid:
+                t.update(patch)
+                found = t
+                break
+        if found is not None:
+            save_schedules(items)
+        return found
+
+
+def _sched_add_run(tid, entry):
+    with SCHED_LOCK:
+        runs = load_sched_runs()
+        arr = runs.get(tid) or []
+        arr.insert(0, dict(entry))
+        runs[tid] = arr[:20]
+        save_sched_runs(runs)
+
+
+def _sched_close_run(tid, started, **patch):
+    with SCHED_LOCK:
+        runs = load_sched_runs()
+        arr = runs.get(tid) or []
+        for e in arr:
+            if abs(float(e.get("at") or 0) - float(started)) < 0.001:
+                e.update(patch)
+                break
+        runs[tid] = arr[:20]
+        save_sched_runs(runs)
+
+
+def _sched_execute(task):
+    """跑一次任务：新会话、按分组的工作区/模型/记忆执行，结果写回会话列表。"""
+    started = time.time()
+    tid = task.get("id") or ""
+    owner = task.get("owner") or first_user()
+    cfg = read_config()
+    proj = find_folder(task.get("folder") or "") if task.get("folder") else None
+    ws = (proj.get("workspace") if proj else "") or cfg["workspace"]
+    model = task.get("model") or (proj.get("model") if proj else "") or cfg["model"]
+    sandbox = (proj.get("sandbox") if proj else "") or ""
+    memory = str(folder_memory_file(proj["name"])) if proj else None
+    exe = agent_mini_exe()
+    sid = uuid.uuid4().hex[:16]
+
+    _sched_add_run(tid, {"at": started, "status": "running", "session": sid,
+                         "seconds": 0, "error": "", "reply": ""})
+    _sched_update(tid, lastStatus="running", lastRunAt=started)
+
+    if not exe:
+        _sched_close_run(tid, started, status="err", error="找不到 agent-mini 可执行文件")
+        _sched_update(tid, lastStatus="err", lastError="找不到 agent-mini 可执行文件")
+        return
+
+    msg = (task.get("prompt") or "").strip() or "（空任务）"
+    msg += "\n\n（这是定时任务自动触发：直接执行并给出结果，不要反问，也不要等待确认。）"
+    report = REPORT_DIR / ("sched_%s.json" % sid)
+    cmd = [exe, "chat", "-m", msg, "-s", sid, "--provider", cfg["provider"],
+           "--model", model, "--workspace", ws, "-y", "--report", str(report)]
+    if sandbox:
+        cmd += ["--sandbox", sandbox]
+    if memory:
+        cmd += ["--memory", memory]
+    env = os.environ.copy()
+    env.pop("PYTHONNOUSERSITE", None)
+    env.pop("PYTHONPATH", None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+
+    error = ""
+    out = ""
+    try:
+        p = subprocess.run(
+            cmd, cwd=str(AM_HOME), env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=1800, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out = (p.stdout or "").strip()
+        if p.returncode != 0:
+            error = ((p.stderr or p.stdout or "").strip() or ("退出码 %s" % p.returncode))[-800:]
+    except subprocess.TimeoutExpired:
+        error = "执行超时（30 分钟）"
+    except OSError as e:
+        error = "启动失败：%s" % e
+
+    data = {}
+    if report.exists():
+        try:
+            data = json.loads(report.read_text("utf-8"))
+        except Exception:
+            data = {}
+        try:
+            report.unlink()
+        except OSError:
+            pass
+
+    reply = str(data.get("reply") or "").strip() or out[-4000:]
+    ok = bool(reply) and not error
+    seconds = round(time.time() - started, 1)
+    if sid:
+        set_owner(sid, owner)
+        patch_meta(sid, {
+            "title": ((task.get("name") or "定时任务") + " · "
+                      + time.strftime("%m-%d %H:%M", time.localtime(started))),
+            "folder": task.get("folder") or "",
+            "model": model,
+            "workspace": ws,
+        })
+    _sched_close_run(tid, started, status="ok" if ok else "err", seconds=seconds,
+                     error=error, reply=reply[:600])
+    next_ts = sched_next(task.get("schedule") or {})
+    _sched_update(
+        tid,
+        lastStatus="ok" if ok else "err",
+        lastError=error[:600],
+        lastRunAt=started,
+        lastSession=sid,
+        nextRunAt=next_ts if task.get("enabled") else 0,
+    )
+
+
+def sched_run_task(task):
+    tid = task.get("id") or ""
+    if not tid or tid in SCHED_RUNNING:
+        return False
+    SCHED_RUNNING.add(tid)
+    try:
+        _sched_execute(task)
+    except Exception as e:          # noqa: BLE001
+        _sched_update(tid, lastStatus="err", lastError="执行异常：%s" % e)
+    finally:
+        SCHED_RUNNING.discard(tid)
+    return True
+
+
+def sched_start():
+    threading.Thread(target=_sched_loop, daemon=True).start()
+
+
+def _sched_loop():
+    time.sleep(3)
+    while True:
+        try:
+            now = time.time()
+            for t in load_schedules():
+                if not t.get("enabled"):
+                    continue
+                nxt = float(t.get("nextRunAt") or 0)
+                if not nxt:
+                    _sched_update(t["id"], nextRunAt=sched_next(t.get("schedule") or {}))
+                    continue
+                if nxt <= now and t["id"] not in SCHED_RUNNING:
+                    # 先把下次时间往后推，避免同一分钟重复触发
+                    _sched_update(t["id"], nextRunAt=sched_next(t.get("schedule") or {}, now + 60))
+                    threading.Thread(target=sched_run_task, args=(dict(t),), daemon=True).start()
+        except Exception:
+            pass
+        time.sleep(SCHED_TICK)
+
+
+def sched_save(body, user):
+    raw = body.get("task") or {}
+    name = (raw.get("name") or "").strip()[:40]
+    prompt = (raw.get("prompt") or "").strip()
+    if not name:
+        return {"error": "任务名不能为空"}
+    if not prompt:
+        return {"error": "提示词不能为空"}
+    sched_raw = raw.get("schedule") or {}
+    kind = sched_raw.get("type")
+    if kind not in SCHED_TYPES:
+        return {"error": "频率类型不对"}
+    if kind == "interval":
+        try:
+            mins = int(sched_raw.get("minutes") or 60)
+        except (TypeError, ValueError):
+            mins = 60
+        schedule = {"type": "interval", "minutes": max(1, min(60 * 24 * 30, mins))}
+    elif kind in ("daily", "weekly"):
+        hh, mm = _parse_hm(sched_raw.get("time") or "09:00")
+        schedule = {"type": kind, "time": "%02d:%02d" % (hh, mm)}
+        if kind == "weekly":
+            try:
+                wd = int(sched_raw.get("weekday") or 1)
+            except (TypeError, ValueError):
+                wd = 1
+            schedule["weekday"] = max(1, min(7, wd))
+    else:
+        expr = (sched_raw.get("expr") or "").strip()
+        if len(expr.split()) != 5 or not sched_next({"type": "cron", "expr": expr}):
+            return {"error": "cron 要写 5 段，例如 0 9 * * *（每天 9 点）"}
+        schedule = {"type": "cron", "expr": " ".join(expr.split())}
+
+    enabled = bool(raw.get("enabled", True))
+    folder = (raw.get("folder") or "").strip()
+    if folder and not find_folder(folder):
+        return {"error": "分组不存在：%s" % folder}
+
+    with SCHED_LOCK:
+        items = load_schedules()
+        tid = (raw.get("id") or "").strip()
+        target = None
+        for t in items:
+            if t.get("id") == tid:
+                target = t
+                break
+        if target is not None and (target.get("owner") or "") != user:
+            target = None
+        if target is None:
+            tid = "t_" + uuid.uuid4().hex[:10]
+            target = {"id": tid, "owner": user, "created": time.time(),
+                      "lastStatus": "", "lastRunAt": 0, "lastError": "",
+                      "lastSession": "", "nextRunAt": 0}
+            items.append(target)
+        target.update({
+            "name": name,
+            "prompt": prompt,
+            "folder": folder,
+            "model": (raw.get("model") or "").strip(),
+            "enabled": enabled,
+            "schedule": schedule,
+        })
+        target["nextRunAt"] = sched_next(schedule) if enabled else 0
+        save_schedules(items)
+    return list_schedules(user)
+
+
+def sched_delete(body, user):
+    tid = (body.get("id") or "").strip()
+    with SCHED_LOCK:
+        items = load_schedules()
+        keep = [t for t in items if not (t.get("id") == tid and (t.get("owner") or "") == user)]
+        if len(keep) == len(items):
+            return {"error": "任务不存在"}
+        save_schedules(keep)
+        runs = load_sched_runs()
+        runs.pop(tid, None)
+        save_sched_runs(runs)
+    return list_schedules(user)
+
+
+def sched_toggle(body, user):
+    tid = (body.get("id") or "").strip()
+    item = None
+    with SCHED_LOCK:
+        items = load_schedules()
+        for t in items:
+            if t.get("id") == tid and (t.get("owner") or "") == user:
+                t["enabled"] = not bool(t.get("enabled"))
+                t["nextRunAt"] = sched_next(t.get("schedule") or {}) if t["enabled"] else 0
+                item = t
+                break
+        if item is None:
+            return {"error": "任务不存在"}
+        save_schedules(items)
+    return list_schedules(user)
+
+
+def sched_run_now(body, user):
+    tid = (body.get("id") or "").strip()
+    for t in load_schedules():
+        if t.get("id") == tid and (t.get("owner") or "") == user:
+            if tid in SCHED_RUNNING:
+                return {"error": "这个任务正在跑，等它结束"}
+            threading.Thread(target=sched_run_task, args=(dict(t),), daemon=True).start()
+            return {"ok": True}
+    return {"error": "任务不存在"}
+
+
 def list_sessions(user):
     cfg = read_config()
     meta = load_meta()
@@ -1870,6 +2307,17 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/folders":
             return self._json(folder_op(body))
 
+        if p == "/api/sched":
+            return self._json(list_schedules(user))
+        if p == "/api/sched/save":
+            return self._json(sched_save(body, user))
+        if p == "/api/sched/delete":
+            return self._json(sched_delete(body, user))
+        if p == "/api/sched/toggle":
+            return self._json(sched_toggle(body, user))
+        if p == "/api/sched/run":
+            return self._json(sched_run_now(body, user))
+
         if p == "/api/project":
             return self._json(project_op(body))
 
@@ -2188,6 +2636,10 @@ def main():
     port = pick_port(want)
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
+    try:
+        sched_start()
+    except Exception:
+        pass
     url = f"http://127.0.0.1:{port}"
     print("=" * 56)
     print("  Agent Mini 图形界面已启动")

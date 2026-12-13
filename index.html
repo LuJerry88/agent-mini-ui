@@ -474,6 +474,41 @@
   .m-head input:focus{border-color:var(--accent-line)}
   .m-body{padding:14px;overflow-y:auto;flex:1;min-height:0}
 
+  /* 定时任务 */
+  .sched-item{
+    display:flex;gap:10px;align-items:flex-start;padding:11px 12px;margin-bottom:8px;
+    border:1px solid var(--line);border-radius:10px;background:var(--bg-soft);
+  }
+  .sched-main{flex:1;min-width:0}
+  .sched-name{font-weight:600;font-size:13.5px;display:flex;align-items:center;gap:6px}
+  .sched-sub{
+    font-size:12px;color:var(--sub);margin-top:4px;overflow:hidden;
+    text-overflow:ellipsis;white-space:nowrap;
+  }
+  .sched-meta{font-size:11.5px;color:var(--sub);margin-top:5px;display:flex;gap:12px;flex-wrap:wrap}
+  .sched-acts{display:flex;gap:6px;flex:none;flex-wrap:wrap;justify-content:flex-end;max-width:230px}
+  .sched-dot{width:7px;height:7px;border-radius:50%;background:var(--sub);display:inline-block;flex:none}
+  .sched-dot.ok{background:#26a269}
+  .sched-dot.err{background:#e5484d}
+  .sched-dot.running{background:#f5a524}
+  .sched-dot.off{background:#9aa0ad}
+  .sched-form{display:grid;gap:11px}
+  .sched-form .f-lab{font-size:12px;color:var(--sub);margin-bottom:5px;display:block}
+  .sched-form input[type=text],.sched-form input[type=time],.sched-form input[type=number],
+  .sched-form textarea,.sched-form select{
+    width:100%;padding:7px 9px;border-radius:8px;border:1px solid var(--line);
+    background:var(--bg);color:var(--text);font-size:13px;font-family:inherit;outline:none;
+  }
+  .sched-form input:focus,.sched-form textarea:focus,.sched-form select:focus{border-color:var(--accent-line)}
+  .sched-form textarea{min-height:92px;resize:vertical;line-height:1.6}
+  .sched-grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .sched-freq{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .sched-freq input[type=number]{width:92px}
+  .sched-freq input[type=time]{width:130px}
+  .sched-freq select{width:auto;min-width:104px}
+  .sched-hint{font-size:11.5px;color:var(--sub);line-height:1.6}
+  .sched-foot{display:flex;gap:8px;justify-content:flex-end;margin-top:4px}
+
   /* 项目设置 / 项目记忆 */
   .proj-tabs{display:flex;gap:6px;margin:0 0 12px}
   .proj-tabs button{padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--sub);font-size:12.5px;cursor:pointer;font-family:inherit}
@@ -676,6 +711,11 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5M9.5 13.5h5"/></svg>
         新建分组
       </button>
+      <button class="tool" id="schedBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 9v4.5l3 1.8M9 2h6"/></svg>
+        定时任务
+        <span class="badge" id="schedCount">0</span>
+      </button>
     </div>
 
     <div class="user-row" id="userRow" hidden>
@@ -813,6 +853,21 @@
       <button class="btn-sm" id="nfCancel">取消</button>
       <button class="btn-sm primary" id="nfOk">创建</button>
     </div>
+  </div>
+</div>
+
+<!-- 定时任务 -->
+<div class="modal" id="schedLayer" hidden>
+  <div class="modal-card wide">
+    <div class="m-head">
+      <h3 id="schedTitle">定时任务</h3>
+      <div class="grow"></div>
+      <button class="btn-sm" id="schedNew">新建任务</button>
+      <button class="icon-btn" id="schedClose" title="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="m-body" id="schedBody"></div>
   </div>
 </div>
 
@@ -2504,6 +2559,7 @@ async function boot() {
     renderModels();
     renderSkillCount();
     renderSessions();
+    loadSched().catch(function () {});
     $('#wsLabel').textContent = state.cfg.workspace || '';
     $('#wsLabel').title = state.cfg.workspace || '';
 
@@ -2912,6 +2968,234 @@ $('#skillClear').onclick = () => {
   state.skillAuto = null;
   renderSkillBar();
 };
+
+/* ================= 定时任务 ================= */
+const schedState = { tasks: [], editing: null };
+
+function fmtTs(ts) {
+  if (!ts) return '';
+  const d = new Date(Number(ts) * 1000);
+  const p2 = n => String(n).padStart(2, '0');
+  return p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes());
+}
+
+async function openSched() {
+  schedState.editing = null;
+  $('#schedLayer').hidden = false;
+  $('#schedTitle').textContent = '定时任务';
+  $('#schedNew').hidden = false;
+  $('#schedBody').innerHTML = '<div class="m-empty">加载中…</div>';
+  await loadSched();
+}
+
+function closeSched() {
+  $('#schedLayer').hidden = true;
+}
+
+async function loadSched() {
+  try {
+    const d = await (await postJSON('/api/sched', {})).json();
+    if (d.error) throw new Error(d.error);
+    schedState.tasks = d.tasks || [];
+    $('#schedCount').textContent = schedState.tasks.filter(t => t.enabled).length;
+    if (!schedState.editing) renderSched();
+  } catch (e) {
+    $('#schedBody').innerHTML = '<div class="m-empty">加载失败：' + esc(e.message) + '</div>';
+  }
+}
+
+function renderSched() {
+  if (schedState.editing) return renderSchedForm();
+  const box = $('#schedBody');
+  $('#schedNew').hidden = false;
+  if (!schedState.tasks.length) {
+    box.innerHTML = '<div class="m-empty">还没有定时任务。写一句话、选个频率，到点它会自己开一个新对话跑完，结果能在左侧会话里看到。</div>';
+    return;
+  }
+  box.innerHTML = schedState.tasks.map(t => {
+    const st = t.lastStatus || '';
+    const dot = !t.enabled ? 'off' : (st === 'ok' ? 'ok' : st === 'err' ? 'err' : st === 'running' ? 'running' : '');
+    const last = t.lastRunAt
+      ? '上次 ' + fmtTs(t.lastRunAt) + (st === 'running' ? ' · 运行中' : st === 'ok' ? ' · 成功' : st === 'err' ? ' · 失败' : '')
+      : '还没跑过';
+    const next = t.enabled ? (t.nextRunAt ? '下次 ' + fmtTs(t.nextRunAt) : '下次待计算') : '已停用';
+    return '<div class="sched-item" data-id="' + esc(t.id) + '">' +
+      '<div class="sched-main">' +
+        '<div class="sched-name"><span class="sched-dot ' + dot + '"></span>' + esc(t.name) + '</div>' +
+        '<div class="sched-sub" title="' + esc(t.prompt) + '">' + esc(t.prompt) + '</div>' +
+        '<div class="sched-meta"><span>' + esc(t.scheduleText) +
+          (t.folder ? ' · 分组 ' + esc(t.folder) : ' · 全局工作区') + '</span>' +
+          '<span>' + esc(last) + '</span><span>' + esc(next) + '</span></div>' +
+        (t.lastError ? '<div class="sched-meta" style="color:#e5484d">' + esc(String(t.lastError).slice(0, 140)) + '</div>' : '') +
+      '</div>' +
+      '<div class="sched-acts">' +
+        '<button class="btn-sm" data-act="run">运行一次</button>' +
+        '<button class="btn-sm" data-act="toggle">' + (t.enabled ? '停用' : '启用') + '</button>' +
+        '<button class="btn-sm" data-act="edit">编辑</button>' +
+        '<button class="btn-sm" data-act="del">删除</button>' +
+      '</div></div>';
+  }).join('');
+  box.querySelectorAll('[data-act]').forEach(b => {
+    b.onclick = () => {
+      const id = b.closest('.sched-item').dataset.id;
+      const act = b.dataset.act;
+      const task = schedState.tasks.find(x => x.id === id) || { id: id };
+      if (act === 'run') return schedRun(id, b);
+      if (act === 'toggle') return schedToggle(id);
+      if (act === 'edit') return schedEdit(task);
+      if (act === 'del') return schedDelete(id);
+    };
+  });
+}
+
+function renderSchedForm() {
+  const t = schedState.editing;
+  $('#schedNew').hidden = true;
+  $('#schedTitle').textContent = t.id ? '编辑定时任务' : '新建定时任务';
+  const folders = (state.folders || []).map(f =>
+    '<option value="' + esc(f) + '">' + esc(f) + '</option>').join('');
+  const s = t.schedule || { type: 'daily', time: '09:00' };
+  $('#schedBody').innerHTML =
+    '<div class="sched-form">' +
+      '<div><span class="f-lab">任务名</span>' +
+        '<input type="text" id="scName" maxlength="40" placeholder="比如：每日早报" value="' + esc(t.name || '') + '"></div>' +
+      '<div class="sched-grid2">' +
+        '<div><span class="f-lab">在哪个分组跑</span><select id="scFolder"><option value="">全局工作区</option>' +
+          folders + '</select></div>' +
+        '<div><span class="f-lab">频率</span><select id="scType">' +
+          ['daily:每天', 'weekly:每周', 'interval:每隔一段时间', 'cron:自定义 cron'].map(x => {
+            const [v, n] = x.split(':');
+            return '<option value="' + v + '">' + n + '</option>';
+          }).join('') + '</select></div>' +
+      '</div>' +
+      '<div id="scFreq"></div>' +
+      '<div><span class="f-lab">提示词（到点发给模型的原话）</span>' +
+        '<textarea id="scPrompt" placeholder="例如：整理工作区里今天新增的文件，写成 5 条要点">' + esc(t.prompt || '') + '</textarea></div>' +
+      '<label class="sched-hint"><input type="checkbox" id="scEnabled" ' +
+        (t.enabled === false ? '' : 'checked') + '> 启用（关掉就只留着手动运行）</label>' +
+      '<div class="sched-foot"><button class="btn-sm" id="scCancel">取消</button>' +
+        '<button class="btn-sm primary" id="scSave">保存</button></div>' +
+    '</div>';
+  $('#scFolder').value = t.folder || '';
+  $('#scType').value = s.type || 'daily';
+  paintFreq(s);
+  $('#scType').onchange = () => paintFreq({
+    type: $('#scType').value, time: '09:00', minutes: 60, weekday: 1, expr: '0 9 * * *'
+  });
+  $('#scCancel').onclick = () => { schedState.editing = null; renderSched(); };
+  $('#scSave').onclick = schedSave;
+}
+
+function paintFreq(s) {
+  const box = $('#scFreq');
+  const type = s.type || 'daily';
+  if (type === 'interval') {
+    box.innerHTML = '<span class="f-lab">每隔多久跑一次</span><div class="sched-freq">' +
+      '<input type="number" id="scMin" min="1" max="43200" value="' + (s.minutes || 60) + '"><span>分钟</span></div>';
+  } else if (type === 'daily') {
+    box.innerHTML = '<span class="f-lab">每天几点</span><div class="sched-freq">' +
+      '<input type="time" id="scTime" value="' + esc(s.time || '09:00') + '"></div>';
+  } else if (type === 'weekly') {
+    const opts = [1, 2, 3, 4, 5, 6, 7].map(n =>
+      '<option value="' + n + '">' + ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][n - 1] + '</option>').join('');
+    box.innerHTML = '<span class="f-lab">每周哪天、几点</span><div class="sched-freq">' +
+      '<select id="scWeekday">' + opts + '</select>' +
+      '<input type="time" id="scTime" value="' + esc(s.time || '09:00') + '"></div>';
+    $('#scWeekday').value = String(s.weekday || 1);
+  } else {
+    box.innerHTML = '<span class="f-lab">cron（分 时 日 月 周）</span>' +
+      '<input type="text" id="scExpr" value="' + esc(s.expr || '0 9 * * *') + '">' +
+      '<div class="sched-hint" style="margin-top:6px">例：每天 9 点 <b>0 9 * * *</b>；每 30 分钟 <b>*/30 * * * *</b>；工作日 18 点 <b>0 18 * * 1-5</b>。</div>';
+  }
+}
+
+async function schedSave() {
+  const type = $('#scType').value;
+  const schedule = { type };
+  if (type === 'interval') {
+    schedule.minutes = Math.max(1, parseInt(($('#scMin') && $('#scMin').value) || '60', 10));
+  } else if (type === 'daily' || type === 'weekly') {
+    schedule.time = ($('#scTime') && $('#scTime').value) || '09:00';
+  } else {
+    schedule.expr = ($('#scExpr').value || '').trim();
+  }
+  if (type === 'weekly') schedule.weekday = parseInt($('#scWeekday').value || '1', 10);
+  const task = {
+    id: (schedState.editing && schedState.editing.id) || '',
+    name: $('#scName').value.trim(),
+    folder: $('#scFolder').value,
+    prompt: $('#scPrompt').value.trim(),
+    enabled: $('#scEnabled').checked,
+    schedule: schedule
+  };
+  if (!task.name) return toast('先给任务起个名字');
+  if (!task.prompt) return toast('提示词不能为空');
+  try {
+    const d = await (await postJSON('/api/sched/save', { task })).json();
+    if (d.error) throw new Error(d.error);
+    schedState.tasks = d.tasks || [];
+    schedState.editing = null;
+    $('#schedCount').textContent = schedState.tasks.filter(x => x.enabled).length;
+    renderSched();
+    toast('已保存');
+  } catch (e) {
+    toast('保存失败：' + e.message);
+  }
+}
+
+function schedEdit(task) {
+  schedState.editing = task
+    ? JSON.parse(JSON.stringify(task))
+    : { name: '', prompt: '', folder: '', enabled: true, schedule: { type: 'daily', time: '09:00' } };
+  renderSchedForm();
+}
+
+async function schedRun(id, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = '已开始'; }
+  try {
+    const d = await (await postJSON('/api/sched/run', { id: id })).json();
+    if (d.error) throw new Error(d.error);
+    toast('已开始执行，跑完会在左侧多出一个会话');
+    setTimeout(loadSched, 4000);
+    setTimeout(loadSched, 20000);
+  } catch (e) {
+    toast('执行失败：' + e.message);
+    if (btn) { btn.disabled = false; btn.textContent = '运行一次'; }
+  }
+}
+
+async function schedToggle(id) {
+  try {
+    const d = await (await postJSON('/api/sched/toggle', { id: id })).json();
+    if (d.error) throw new Error(d.error);
+    schedState.tasks = d.tasks || [];
+    $('#schedCount').textContent = schedState.tasks.filter(x => x.enabled).length;
+    renderSched();
+  } catch (e) {
+    toast('操作失败：' + e.message);
+  }
+}
+
+async function schedDelete(id) {
+  if (!confirm('删掉这个定时任务？已经跑出来的会话不会删。')) return;
+  try {
+    const d = await (await postJSON('/api/sched/delete', { id: id })).json();
+    if (d.error) throw new Error(d.error);
+    schedState.tasks = d.tasks || [];
+    $('#schedCount').textContent = schedState.tasks.filter(x => x.enabled).length;
+    renderSched();
+    toast('已删除');
+  } catch (e) {
+    toast('删除失败：' + e.message);
+  }
+}
+
+$('#schedBtn').onclick = openSched;
+$('#schedClose').onclick = closeSched;
+$('#schedNew').onclick = () => schedEdit(null);
+$('#schedLayer').addEventListener('pointerdown', e => {
+  if (e.target.id === 'schedLayer') closeSched();
+});
 
 $('#newFolderBtn').onclick = async () => {
   const r = await createFolderFlow();

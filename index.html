@@ -724,6 +724,9 @@
           <button class="clip" id="clipBtn" title="添加附件（也可拖入 / 粘贴）">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.2-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
           </button>
+          <button class="clip" id="shotBtn" title="截取电脑当前屏幕，作为附件">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l1.5-2h7L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.5" r="3.2"/></svg>
+          </button>
           <input type="file" id="fileInput" multiple hidden>
           <div class="field">
             <div class="att-bar" id="attachBar"></div>
@@ -1797,13 +1800,91 @@ function skillMatches(q) {
 async function fileMatches(q) {
   const files = await ensureTree();
   const s = q.trim().toLowerCase();
-  const hit = files.filter(f => !s || f.toLowerCase().indexOf(s) >= 0);
-  const rank = f => (f.split('/').pop().toLowerCase().indexOf(s) >= 0 ? 0 : 1);
-  hit.sort((a, b) => rank(a) - rank(b) || a.length - b.length);
-  return hit.slice(0, 10).map(rel => ({
-    title: rel.split('/').pop(), sub: rel, tail: '文件',
-    act: () => insertAtRef(rel)
-  }));
+  const isDir = p => /\/$/.test(p);
+  const under = s.endsWith('/');
+  const hit = files.filter(f => {
+    if (!s) return f.replace(/\/$/, '').indexOf('/') < 0;   // 根目录只列第一层
+    if (under) return f !== s && f.startsWith(s);
+    return f.toLowerCase().indexOf(s) >= 0;
+  });
+  if (under) {
+    const depth = p => p.slice(s.length).split('/').filter(Boolean).length;
+    hit.sort((a, b) => depth(a) - depth(b) || (isDir(b) - isDir(a)) || a.length - b.length);
+  } else {
+    hit.sort((a, b) => (isDir(b) - isDir(a)) || a.length - b.length);
+  }
+  const items = hit.slice(0, 8).map(rel => {
+    const dir = isDir(rel);
+    const base = rel.replace(/\/$/, '');
+    return {
+      title: base.split('/').pop() + (dir ? '/' : ''),
+      sub: dir ? '文件夹 · ' + base : rel,
+      tail: dir ? '文件夹' : '文件',
+      act: dir ? () => drillInto(rel) : () => insertAtRef(rel)
+    };
+  });
+  const slash = s.lastIndexOf('/');
+  if (slash >= 0) {
+    const p = s.replace(/\/$/, '');
+    const cut = p.lastIndexOf('/');
+    const up = cut >= 0 ? p.slice(0, cut + 1) : '';
+    items.unshift({
+      title: '..', sub: up ? '上一级 · ' + up : '回到项目根目录', tail: '返回',
+      act: () => drillInto(up)
+    });
+  }
+  items.push({
+    title: '浏览电脑上的文件…', sub: '弹出选择框，可多选，引用到对话里', tail: '浏览',
+    act: () => browseRefs('files')
+  });
+  items.push({
+    title: '浏览电脑上的文件夹…', sub: '弹出选择框，文件夹里的文件一起带上', tail: '浏览',
+    act: () => browseRefs('folder')
+  });
+  return items;
+}
+
+function drillInto(prefix) {
+  const t = $('#input');
+  const v = t.value;
+  const pos = t.selectionStart == null ? v.length : t.selectionStart;
+  const start = state.cmdStart;
+  t.value = v.slice(0, start) + '@' + prefix + v.slice(pos);
+  const caret = start + 1 + prefix.length;
+  t.setSelectionRange(caret, caret);
+  t.dispatchEvent(new Event('input'));
+  t.focus();
+}
+
+async function browseRefs(kind) {
+  const t = $('#input');
+  const start = state.cmdStart;
+  const before = t.value.slice(start, start + 1);
+  toast(kind === 'files' ? '在电脑上选文件…' : '在电脑上选文件夹…');
+  try {
+    const url = kind === 'files' ? '/api/pick-files' : '/api/pick-folder';
+    const r = await (await postJSON(url, {})).json();
+    if (r.error) return toast(r.error);
+    if (r.canceled) return;
+    const paths = (r.paths && r.paths.length) ? r.paths : (r.path ? [r.path] : []);
+    if (!paths.length) return;
+    if (before !== '@') return;                    // 面板已关/输入变了，就不硬插
+    const v = t.value;
+    const pos = t.selectionStart == null ? v.length : t.selectionStart;
+    if (!v.slice(start).startsWith('@')) return;
+    const tokens = paths.map(p => {
+      let a = String(p).replace(/\\/g, '/');
+      if (kind === 'folder' && !/\/$/.test(a)) a += '/';
+      return /[\s"']/.test(a) ? '@"' + a + '" ' : '@' + a + ' ';
+    }).join('');
+    t.value = v.slice(0, start) + tokens + v.slice(pos);
+    const caret = start + tokens.length;
+    t.setSelectionRange(caret, caret);
+    t.dispatchEvent(new Event('input'));
+    t.focus();
+  } catch (e) {
+    toast('选择失败：' + e.message);
+  }
 }
 
 function insertAtRef(rel) {
@@ -2839,6 +2920,25 @@ $('#newFolderBtn').onclick = async () => {
 
 /* 附件 */
 $('#clipBtn').onclick = () => $('#fileInput').click();
+$('#shotBtn').onclick = async () => {
+  const btn = $('#shotBtn');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  toast('截屏中…（截的是电脑整屏，2 秒后抓取）');
+  try {
+    await new Promise(r => setTimeout(r, 1800));
+    const r = await postJSON('/api/screenshot', {});
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    state.atts.push({ name: d.name, rel: d.rel, abs: d.abs, size: d.size });
+    renderAttach();
+    toast('截屏已作为附件加入');
+  } catch (e) {
+    toast('截屏失败：' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+};
 $('#fileInput').addEventListener('change', e => {
   uploadFiles(e.target.files);
   e.target.value = '';

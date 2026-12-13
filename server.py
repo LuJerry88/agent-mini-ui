@@ -209,68 +209,119 @@ TREE_SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", "env", "dis
 
 
 def list_tree(workspace, limit=1500):
-    """给输入框的 @ 补全列出项目里的文件（相对路径）。"""
+    """给输入框的 @ 补全列出项目里的文件和文件夹（文件夹带结尾斜杠）。"""
     try:
         root = Path(workspace).expanduser()
     except (OSError, ValueError):
         return [], False
     if not root.is_dir():
         return [], False
-    files, truncated = [], False
+    items, truncated = [], False
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames
-                       if d not in TREE_SKIP and not d.startswith(".")
-                       and not d.startswith("_backup")]
-        for fn in filenames:
+        dirnames[:] = sorted(d for d in dirnames
+                             if d not in TREE_SKIP and not d.startswith(".")
+                             and not d.startswith("_backup"))
+        here = Path(dirpath)
+        if here != root:
             try:
-                rel = (Path(dirpath) / fn).relative_to(root).as_posix()
+                items.append(here.relative_to(root).as_posix() + "/")
+            except ValueError:
+                pass
+            if len(items) >= limit:
+                truncated = True
+                break
+        for fn in sorted(filenames):
+            try:
+                rel = (here / fn).relative_to(root).as_posix()
             except ValueError:
                 continue
-            files.append(rel)
-            if len(files) >= limit:
+            items.append(rel)
+            if len(items) >= limit:
                 truncated = True
                 break
         if truncated:
             break
-    files.sort()
-    return files, truncated
+    items.sort()
+    return items, truncated
 
 
-AT_TOKEN = re.compile(r"(?<![\w@])@([^\s@，。；：、“”‘’（）()\[\]【】<>]{1,160})")
+AT_TOKEN = re.compile(
+    r'(?<![\w@])@(?:"([^"\n]{1,300})"|([^\s@，。；：、“”‘’（）()\[\]【】<>]{1,160}))')
 
 
-def expand_at_refs(message, workspace, max_files=3, max_bytes=40000):
-    """把消息里的 @相对路径 展开成文件内容，跟在这条消息后面。"""
+def _ref_block(path, label, max_bytes):
+    """读一个文件，返回 markdown 代码块；读不了返回 None。"""
+    try:
+        if path.stat().st_size > max_bytes * 4:
+            return None
+        data = path.read_text("utf-8", errors="replace")
+    except (OSError, ValueError):
+        return None
+    if len(data) > max_bytes:
+        data = data[:max_bytes] + "\n…（文件过长，已截断）"
+    lang = path.suffix.lstrip(".").lower() or "text"
+    return "### %s\n```%s\n%s\n```" % (label, lang, data)
+
+
+def expand_at_refs(message, workspace, max_files=3, max_bytes=40000, allow_abs=False):
+    """把消息里的 @路径 展开成文件内容；@文件夹/ 会读进里面的文件。
+
+    allow_abs=True 时允许引用项目之外的绝对路径（仅限本机访问）。
+    """
     try:
         root = Path(workspace).expanduser().resolve()
     except (OSError, ValueError):
-        return message
-    if not root.is_dir():
-        return message
+        root = None
     seen, blocks = [], []
+
+    def walk_dir(base, cap):
+        out = []
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in TREE_SKIP and not d.startswith("."))
+            for fn in sorted(filenames):
+                out.append(Path(dirpath) / fn)
+                if len(out) >= cap:
+                    return out
+        return out
+
     for m in AT_TOKEN.finditer(message):
-        rel = m.group(1).strip().strip("。,;:：、").replace("\\", "/").lstrip("/")
-        if not rel or rel in seen:
+        raw = (m.group(1) or m.group(2) or "").strip().strip("。,;:：、").replace("\\", "/")
+        if not raw or raw in seen:
             continue
+        seen.append(raw)
         try:
-            f = (root / rel).resolve()
+            target = Path(raw).expanduser()
+            is_abs = target.is_absolute()
+            base = target.resolve() if is_abs else ((root / raw).resolve() if root else None)
         except (OSError, ValueError):
             continue
-        if f != root and root not in f.parents:
+        if base is None:
             continue
-        if not f.is_file():
+        if is_abs and not allow_abs:
             continue
-        try:
-            data = f.read_text("utf-8", errors="replace")
-        except OSError:
+        if not is_abs and root is not None and base != root and root not in base.parents:
             continue
-        if len(data) > max_bytes:
-            data = data[:max_bytes] + "\n…（文件过长，已截断）"
-        seen.append(rel)
-        lang = f.suffix.lstrip(".").lower() or "text"
-        blocks.append("### %s\n```%s\n%s\n```" % (rel, lang, data))
-        if len(seen) >= max_files:
+
+        if base.is_dir():
+            for f in walk_dir(base, max(1, max_files - len(blocks))):
+                try:
+                    label = str(f.relative_to(root).as_posix()) if root and root in f.parents \
+                        else f.name
+                except ValueError:
+                    label = f.name
+                block = _ref_block(f, label, max_bytes)
+                if block:
+                    blocks.append(block)
+                if len(blocks) >= max_files:
+                    break
+        elif base.is_file():
+            block = _ref_block(base, raw if not is_abs else base.name, max_bytes)
+            if block:
+                blocks.append(block)
+        if len(blocks) >= max_files:
             break
+
     if not blocks:
         return message
     return (message + "\n\n## 用户引用的文件（内容已读入，不用再读）\n\n"
@@ -309,6 +360,91 @@ def pick_folder_dialog():
         return {"error": "打不开选择框：%s" % e}
     finally:
         PICK_LOCK.release()
+
+
+def pick_files_dialog():
+    """在电脑桌面弹出选文件对话框（可多选）。"""
+    if not PICK_LOCK.acquire(blocking=False):
+        return {"error": "已经有一个选择框开着，先在电脑上选完"}
+    try:
+        ps = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+            "Add-Type -AssemblyName System.Windows.Forms;"
+            "$d = New-Object System.Windows.Forms.OpenFileDialog;"
+            "$d.Title = '选择要引用的文件';"
+            "$d.Multiselect = $true;"
+            "$d.Filter = '所有文件 (*.*)|*.*';"
+            "if ($d.ShowDialog() -eq 'OK') { Write-Output ($d.FileNames -join \"`n\") }"
+        )
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-Command", ps],
+            capture_output=True, text=True, timeout=300,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        paths = [x.strip() for x in (out.stdout or "").splitlines() if x.strip()]
+        if not paths:
+            return {"canceled": True, "paths": []}
+        return {"paths": paths, "canceled": False}
+    except subprocess.TimeoutExpired:
+        return {"error": "等你选文件太久（5 分钟），超时了"}
+    except OSError as e:
+        return {"error": "打不开选择框：%s" % e}
+    finally:
+        PICK_LOCK.release()
+
+
+def capture_screen(user, scale_max=2200):
+    """截当前电脑整个屏幕，存到工作区 uploads 下，返回和上传一致的字段。"""
+    ws = Path(read_config()["workspace"])
+    updir = ws / "uploads" / safe_dirname(user)
+    updir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    dest = updir / f"{stamp}_截图.png"
+    n = 1
+    while dest.exists():
+        dest = updir / f"{stamp}_{n}_截图.png"
+        n += 1
+    p = str(dest).replace("'", "''")
+    ps = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+        "Add-Type -AssemblyName System.Windows.Forms;"
+        "Add-Type -AssemblyName System.Drawing;"
+        "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen;"
+        "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height;"
+        "$g = [System.Drawing.Graphics]::FromImage($bmp);"
+        "$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size);"
+        "$max = %d;"
+        "if ($b.Width -gt $max) {"
+        "  $h = [int]($b.Height * $max / $b.Width);"
+        "  $s = New-Object System.Drawing.Bitmap $max, $h;"
+        "  $g2 = [System.Drawing.Graphics]::FromImage($s);"
+        "  $g2.InterpolationMode = 'HighQualityBicubic';"
+        "  $g2.DrawImage($bmp, 0, 0, $max, $h);"
+        "  $s.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png);"
+        "  $g2.Dispose(); $s.Dispose();"
+        "} else { $bmp.Save('%s', [System.Drawing.Imaging.ImageFormat]::Png) }"
+        "$g.Dispose(); $bmp.Dispose(); Write-Output 'ok'"
+    ) % (scale_max, p, p)
+    try:
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-Command", ps],
+            capture_output=True, text=True, timeout=30,
+            encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "截图超时了"}
+    except OSError as e:
+        return {"error": "截图失败：%s" % e}
+    if not dest.exists() or dest.stat().st_size == 0:
+        msg = ((out.stderr or out.stdout or "").strip() or "没有生成图片")[:300]
+        return {"error": "截图失败：" + msg}
+    return {
+        "ok": True, "name": dest.name,
+        "rel": f"uploads/{safe_dirname(user)}/{dest.name}",
+        "abs": str(dest), "size": dest.stat().st_size,
+    }
 
 
 # ---- 每个项目自己的记忆（agent-mini 的 memory.json 同格式）----
@@ -1564,6 +1700,12 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/pick-folder":
             return self._json(pick_folder_dialog())
 
+        if p == "/api/pick-files":
+            return self._json(pick_files_dialog())
+
+        if p == "/api/screenshot":
+            return self._json(capture_screen(user))
+
         return self._json({"error": "not found"}, 404)
 
     # ---------- 附件上传：按账号分目录，写到工作区 uploads/<账号>/ ----------
@@ -1666,7 +1808,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if not message:
             return self._json({"error": "消息为空"}, 400)
-        message = expand_at_refs(message, workspace)
+        message = expand_at_refs(message, workspace,
+                                 allow_abs=self._client_is_local())
         if not exe:
             return self._json({"error": "找不到 agent-mini 可执行文件"}, 500)
         if sid and not can_see(sid, user):

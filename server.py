@@ -2972,6 +2972,12 @@ def main():
     except Exception as e:      # noqa: BLE001
         print("  联网补丁：检查失败 %s" % e)
     try:
+        from shpatch import ensure as ensure_sh_patch
+        spath, sstat = ensure_sh_patch()
+        print("  shell补丁：%s%s" % (sstat, ("（%s）" % spath) if spath else ""))
+    except Exception as e:      # noqa: BLE001
+        print("  shell补丁：检查失败 %s" % e)
+    try:
         sched_start()
     except Exception:
         pass

@@ -466,6 +466,19 @@ public class SnipWin {
   public static string Cls(IntPtr h) { var b = new StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
 }
 '@
+Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+public class SnipForm : Form {
+  public string Kind { get { return "snip"; } }
+  public SnipForm() {
+    DoubleBuffered = true;
+    SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint, true);
+    UpdateStyles();
+  }
+}
+'@
 [DpiAw]::SetProcessDPIAware() | Out-Null
 $target = [IntPtr]::Zero
 $fg = [SnipWin]::GetForegroundWindow()
@@ -482,9 +495,19 @@ $bmp = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.CopyFromScreen($vs.Location, [System.Drawing.Point]::Empty, $vs.Size)
 $g.Dispose()
-$f = New-Object System.Windows.Forms.Form
+# 预先做好一张“压暗”的底图，拖动时只贴图，不再每次算半透明蒙版（蒙版每帧重算会闪）
+$dim = New-Object System.Drawing.Bitmap $bmp.Width, $bmp.Height
+$dg = [System.Drawing.Graphics]::FromImage($dim)
+$dg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+$dg.DrawImageUnscaled($bmp, 0, 0)
+$mask = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(150, 0, 0, 0))
+$dg.FillRectangle($mask, 0, 0, $dim.Width, $dim.Height)
+$mask.Dispose()
+$dg.Dispose()
+$f = New-Object SnipForm
 $f.FormBorderStyle = 'None'
 $f.StartPosition = 'Manual'
+$f.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
 $f.Bounds = $vs
 $f.TopMost = $true
 $f.ShowInTaskbar = $false
@@ -492,26 +515,39 @@ $f.Cursor = [System.Windows.Forms.Cursors]::Cross
 $f.BackColor = [System.Drawing.Color]::Black
 $f.KeyPreview = $true
 $script:bmp = $bmp
+$script:dim = $dim
 $script:sel = New-Object System.Drawing.Rectangle 0, 0, 0, 0
 $script:down = $false
 $script:sx = 0
 $script:sy = 0
+$script:accent = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 77, 107, 254)), 2
+$script:hintFont = New-Object System.Drawing.Font 'Microsoft YaHei', 14
+$script:sizeFont = New-Object System.Drawing.Font 'Consolas', 12
 $f.Add_Paint({
   param($s, $e)
-  $e.Graphics.DrawImage($script:bmp, 0, 0)
-  $mask = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(110, 0, 0, 0))
-  $e.Graphics.FillRectangle($mask, 0, 0, $script:bmp.Width, $script:bmp.Height)
-  $mask.Dispose()
-  if ($script:sel.Width -gt 0 -and $script:sel.Height -gt 0) {
-    $dst = New-Object System.Drawing.Rectangle $script:sel.X, $script:sel.Y, $script:sel.Width, $script:sel.Height
-    $e.Graphics.DrawImage($script:bmp, $dst, $script:sel, [System.Drawing.GraphicsUnit]::Pixel)
-    $pen = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(255, 77, 107, 254)), 2
-    $e.Graphics.DrawRectangle($pen, $script:sel)
-    $pen.Dispose()
+  $gfx = $e.Graphics
+  $gfx.DrawImageUnscaled($script:dim, 0, 0)
+  $r = $script:sel
+  if ($r.Width -gt 0 -and $r.Height -gt 0) {
+    $gfx.DrawImage($script:bmp, $r, $r, [System.Drawing.GraphicsUnit]::Pixel)
+    $gfx.DrawRectangle($script:accent, $r)
+    $label = '{0} × {1}' -f $r.Width, $r.Height
+    $ly = $r.Y - 26
+    if ($ly -lt 4) { $ly = $r.Y + 6 }
+    $lx = $r.X
+    if ($lx -lt 4) { $lx = 4 }
+    $bg = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(210, 20, 22, 28))
+    $sz = $gfx.MeasureString($label, $script:sizeFont)
+    $gfx.FillRectangle($bg, $lx, $ly, $sz.Width + 10, $sz.Height + 2)
+    $bg.Dispose()
+    $gfx.DrawString($label, $script:sizeFont, [System.Drawing.Brushes]::White, $lx + 5, $ly + 1)
   }
-  $font = New-Object System.Drawing.Font 'Microsoft YaHei', 15
-  $e.Graphics.DrawString('拖一个框选区，Esc 取消', $font, [System.Drawing.Brushes]::White, 26, 26)
-  $font.Dispose()
+  $hint = '拖一个框选区 · 松开完成 · Esc 取消'
+  $hb = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(200, 20, 22, 28))
+  $hs = $gfx.MeasureString($hint, $script:hintFont)
+  $gfx.FillRectangle($hb, 20, 20, $hs.Width + 14, $hs.Height + 6)
+  $hb.Dispose()
+  $gfx.DrawString($hint, $script:hintFont, [System.Drawing.Brushes]::White, 27, 23)
 })
 $f.Add_MouseDown({
   param($s, $e)
@@ -575,6 +611,7 @@ if ($script:sel.Width -gt 8 -and $script:sel.Height -gt 8) {
   Write-Output 'CANCEL'
 }
 $script:bmp.Dispose()
+$script:dim.Dispose()
 $f.Dispose()
 """
 

@@ -2157,12 +2157,6 @@ def list_models():
             err = f"连不上 {base}：{e.reason}"
         except Exception as e:
             err = str(e)
-    try:
-        import dsweb
-        if dsweb.load_token():
-            names.append(DS_MODEL)
-    except Exception:
-        pass
     return names, err
 
 
@@ -2769,12 +2763,9 @@ class Handler(BaseHTTPRequestHandler):
 
         provider = cfg["provider"]
         if model == DS_MODEL:
-            # 走本进程的 /v1 代理，底下是 DeepSeek 网页账号（只回答文本，不调工具）
-            provider = "local"
-            try:
-                ensure_ds_provider()
-            except Exception:
-                pass
+            # 已从模型下拉里拿掉；老会话里残留的选择回落到默认模型
+            fallback = (cfg.get("model") or "").strip()
+            model = fallback if fallback and fallback != DS_MODEL else "qwen3.5:9b"
 
         run_id = uuid.uuid4().hex[:12]
         report = REPORT_DIR / f"{run_id}.json"

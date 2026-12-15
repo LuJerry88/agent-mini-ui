@@ -59,6 +59,9 @@ python server.py --lan    # 局域网
   - **原图直送**：输入框下面勾「原图」，或在消息里写「看原图」，就不转文字了，直接把图片 base64 发给当前模型。前提是该模型自己有 vision 能力（`gemma4:12b`、`qwen3.5:9b` 都有，`deepseek-r1:7b` 这类没有，会自动退回转文字），对话里显示 `🖼 原图直送 · gemma4:12b · 1 张`。
     - 靠的是给 agent-mini 打的补丁 `imgpatch.py`：`agent-mini chat` 多一个 `--image PATH`（可重复），该轮首条 user 消息带上 `images`，Ollama 原生支持；base64 只在内存里，不写进会话文件。
     - 代价是慢：原图直读 1024 宽截图、gemma4:12b 在本机约 15 秒（冷启动更久），比 minicpm-v 转文字（2.7 秒）慢，但细节更准（能读出界面上的具体文字和操作逻辑）。
+  - **DeepSeek 网页账号看图**：勾「原图」但当前模型自己没有视觉能力（`deepseek-r1:7b`、`qwen3:4b-16k` 这类），会自动改用你登录的 DeepSeek 网页账号真看图——`dsweb.py` 把图片传到 `chat.deepseek.com`（`/api/v0/file/upload_file`，要 PoW，文件会被标成 `model_kind=VISION`），解析完用 `ref_file_ids` 带进对话，再把它的描述拼进提示词给本地模型。实测 640 KB 截图约 7 秒，能读出界面标题、侧栏对话名这类细节，对话里显示 `🖼 已识图 · DeepSeek 网页账号 · 1 张`。
+    - 没配 userToken 或上传失败，会自动退回本地 minicpm-v 转文字，不会报错。
+    - 顺手也把 `/v1/chat/completions` 开了图片：`content` 里放 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`（或 http 链接、本地路径），代理会自动上传给 DeepSeek 再回答，走标准 OpenAI 格式，任何客户端都能直接发图。
 - **流式执行**：模型思考、工具调用（写文件 / 跑命令）实时显示，工具以标签形式列出，点标签看参数。
 - **运行统计**：每轮显示迭代次数、token 数、耗时。
 - **中断**：执行中点「停止」直接 kill 进程树。

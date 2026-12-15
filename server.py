@@ -12,10 +12,12 @@ Agent Mini Web UI —— 给本地命令行 agent-mini 套一层图形外壳。
 
 只依赖 Python 标准库，直接 `python server.py` 即可。
 """
+import base64
 import hashlib
 import hmac
 import io
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -1062,6 +1064,76 @@ def ensure_ds_provider():
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), "utf-8")
     return True
+
+
+def ds_ready():
+    """有没有可用的 DeepSeek 网页账号（配了 userToken 才算）。"""
+    try:
+        import dsweb
+        return bool(dsweb.clean_token(dsweb.load_token()))
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+DS_IMAGE_PROMPT = ("请仔细看这张图片，先用一句话说它是什么，再把画面里能看到的文字逐条"
+                   "转写出来，最后说明布局和关键内容。不要客套话。")
+
+
+def ds_describe(paths, prompt=DS_IMAGE_PROMPT, timeout=180):
+    """用自己登录的 DeepSeek 网页账号看图（真看图，不是本地转文字）。
+
+    返回 (提示词片段, 用到的图片路径)。失败返回 ("", [])。
+    """
+    import dsweb
+    parts, used = [], []
+    for p in (paths or [])[:3]:
+        try:
+            ans = (dsweb.ask(prompt, images=[p], timeout=timeout) or "").strip()
+        except Exception:                                        # noqa: BLE001
+            continue
+        if ans:
+            used.append(p)
+            parts.append("- 图片 %s：\n%s" % (os.path.basename(p), ans))
+    if not parts:
+        return "", []
+    return ("【图片内容（由 DeepSeek 网页账号看图得出，你看不到原始像素，只能依赖这段转述）】\n"
+            + "\n".join(parts)), used
+
+
+def img_to_temp(url, limit=20 * 1024 * 1024):
+    """把 OpenAI 里的 image_url（data: base64 / http(s) / 本地路径）落成临时文件。"""
+    if not url:
+        return ""
+    url = str(url).strip()
+    TMP_IMG = DATA_DIR / "tmpimg"
+    TMP_IMG.mkdir(parents=True, exist_ok=True)
+    if url.startswith("data:"):
+        try:
+            head, b64 = url.split(",", 1)
+            ext = ".png"
+            for k, e in (("image/jpeg", ".jpg"), ("image/jpg", ".jpg"),
+                         ("image/webp", ".webp"), ("image/gif", ".gif"),
+                         ("image/bmp", ".bmp")):
+                if k in head:
+                    ext = e
+            blob = base64.b64decode(b64)
+        except Exception:                                        # noqa: BLE001
+            return ""
+        p = TMP_IMG / (uuid.uuid4().hex[:12] + ext)
+        p.write_bytes(blob)
+        return str(p)
+    if url.startswith(("http://", "https://")):
+        try:
+            with urlopen(url, timeout=30) as r:
+                blob = r.read(limit)
+            ext = mimetypes.guess_extension(
+                (r.headers.get("Content-Type") or "").split(";")[0].strip()) or ".png"
+        except Exception:                                        # noqa: BLE001
+            return ""
+        p = TMP_IMG / (uuid.uuid4().hex[:12] + ext)
+        p.write_bytes(blob)
+        return str(p)
+    return url if os.path.exists(url) else ""
 
 
 # --------------------------------------------------------------------------- #
@@ -2410,18 +2482,35 @@ class Handler(BaseHTTPRequestHandler):
         import dsweb
         msgs = body.get("messages") or []
         prompt = ""
+        imgs = []
         for m in msgs:
             if (m.get("role") or "") != "user":
                 continue
             c = m.get("content")
-            if isinstance(c, list):
-                c = " ".join(x.get("text", "") for x in c if isinstance(x, dict))
-            if c:
-                prompt = c
+            if isinstance(c, str):
+                prompt = c or prompt
+                continue
+            if not isinstance(c, list):
+                continue
+            texts = []
+            for part in c:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype in ("image_url", "input_image"):
+                    u = part.get("image_url")
+                    url = u.get("url") if isinstance(u, dict) else (u or part.get("image"))
+                    p = img_to_temp(url)
+                    if p:
+                        imgs.append(p)
+                else:
+                    texts.append(part.get("text") or "")
+            if any(texts):
+                prompt = " ".join(t for t in texts if t)
         if not prompt.strip():
             return self._json({"error": "空消息"}, 400)
         try:
-            answer = dsweb.ask(prompt, timeout=180)
+            answer = dsweb.ask(prompt, timeout=180, images=imgs[:3])
         except Exception as e:                                  # noqa: BLE001
             answer = "（DeepSeek 网页账号出错：%s）" % e
 
@@ -2739,6 +2828,7 @@ class Handler(BaseHTTPRequestHandler):
         # 图片：默认先用本地视觉模型转成文字；勾了「原图」或说了「看原图」时，
         # 直接把图片 base64 塞进消息（agent_mini 的 --image，要求模型自己有 vision）。
         vision_note, vision_imgs, vision_model, raw_imgs = "", [], "", []
+        vision_src = ""
         try:
             import vision as _vision
             vision_model = _vision.MODEL
@@ -2747,10 +2837,14 @@ class Handler(BaseHTTPRequestHandler):
                 _raw = bool(body.get("visionRaw")) or _vision.wants_raw(message)
                 if _raw and _vision.supports_vision(model):
                     raw_imgs = _paths
-                else:
+                elif _raw and ds_ready():
+                    # 模型自己没视觉能力，但配了 DeepSeek 网页账号：让它真看图
+                    vision_note, vision_imgs = ds_describe(_paths)
+                    vision_src = "ds" if vision_imgs else ""
+                if not raw_imgs and not vision_imgs:
                     vision_note, vision_imgs = _vision.describe_all(message, workspace, model=_vision.MODEL)
         except Exception:
-            vision_note, vision_imgs, raw_imgs = "", [], []
+            vision_note, vision_imgs, raw_imgs, vision_src = "", [], [], ""
         # 自动联网：用户问的是"最新/今天/价格"这类，先抓一次再交给模型。
         web_source, web_hits = "", []
         if body.get("webAuto", True):
@@ -2846,7 +2940,9 @@ class Handler(BaseHTTPRequestHandler):
                   "text": "🖼 原图直送 · %s · %d 张" % (model, len(raw_imgs))})
         elif vision_imgs:
             emit({"type": "log", "kind": "text", "name": "",
-                  "text": "🖼 已识图 · %s · %d 张" % (vision_model, len(vision_imgs))})
+                  "text": "🖼 已识图 · %s · %d 张"
+                          % ("DeepSeek 网页账号" if vision_src == "ds" else vision_model,
+                             len(vision_imgs))})
         if web_hits:
             emit({"type": "log", "kind": "text", "name": "",
                   "text": "🌐 已联网 · %s · %d 条" % (web_source or "未知源", len(web_hits))})

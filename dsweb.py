@@ -10,11 +10,14 @@
 
 import base64
 import json
+import mimetypes
 import os
 import struct
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
+import uuid
 
 BASE = "https://chat.deepseek.com"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -106,6 +109,15 @@ def _post(path, payload, token, extra=None, timeout=30):
         return e.code, e.read()
 
 
+def _get(path, token, timeout=30):
+    req = urllib.request.Request(BASE + path, headers=_headers(token), method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
 def _json_or_raise(status, raw, what):
     text = raw.decode("utf-8", "ignore")
     if status == 429:
@@ -190,6 +202,87 @@ def _pow_header(token, timeout=30):
     return _solve_pow(ch)
 
 
+# ---------- 文件 / 图片上传 ----------
+
+def _wait_file(token, fid, timeout=120, interval=0.8):
+    """等网页端把文件解析完（图片会判成 VISION，解析 2~5 秒）。"""
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        status, raw = _get("/api/v0/file/fetch_files?file_ids=" +
+                           urllib.parse.quote(fid), token)
+        try:
+            data = json.loads(raw.decode("utf-8", "ignore"))
+        except Exception:
+            data = {}
+        biz = (data.get("data") or {}).get("biz_data") or {}
+        files = biz.get("files") if isinstance(biz, dict) else None
+        if files:
+            st = (files[0] or {}).get("status") or ""
+            last = st
+            if st == "SUCCESS":
+                return files[0]
+            if st in ("FAILED", "ERROR"):
+                raise DsError("DeepSeek 解析文件失败（%s）" % st)
+        time.sleep(interval)
+    raise DsError("DeepSeek 解析文件超时（最后状态 %s）" % (last or "未知"))
+
+
+def upload_file(path, token=None, timeout=120, wait=True):
+    """把本地图片/文件传到自己账号的 DeepSeek 网页端，返回 file_id。
+
+    之后在 chat/completion 里用 ref_file_ids=[file_id] 引用；图片会被标成
+    model_kind=VISION，DeepSeek 会真的去看图（不是 OCR 转文字）。
+    """
+    token = clean_token(token or load_token())
+    if not token:
+        raise DsError("还没填 DeepSeek 网页账号的 userToken")
+    path = os.path.abspath(path)
+    if not os.path.exists(path):
+        raise DsError("文件不存在：%s" % path)
+
+    target = "/api/v0/file/upload_file"
+    status, raw = _post("/api/v0/chat/create_pow_challenge",
+                        {"target_path": target}, token)
+    data = _json_or_raise(status, raw, "领取上传 PoW 挑战")
+    ch = ((data.get("data") or {}).get("biz_data") or {}).get("challenge")
+    if not ch:
+        raise DsError("上传 PoW 挑战为空")
+    pow_hdr = _solve_pow(ch)
+
+    name = os.path.basename(path)
+    ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    with open(path, "rb") as f:
+        blob = f.read()
+    bd = "----dswebform" + uuid.uuid4().hex
+    body = bytearray()
+    body += ("--%s\r\n" % bd).encode()
+    body += ('Content-Disposition: form-data; name="file"; filename="%s"\r\n'
+             % name).encode("utf-8")
+    body += ("Content-Type: %s\r\n\r\n" % ctype).encode()
+    body += blob
+    body += ("\r\n--%s--\r\n" % bd).encode()
+
+    h = _headers(token, {"Content-Type": "multipart/form-data; boundary=%s" % bd,
+                         "x-ds-pow-response": pow_hdr})
+    req = urllib.request.Request(BASE + target, data=bytes(body),
+                                 headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            info = json.loads(r.read().decode("utf-8", "ignore"))
+    except urllib.error.HTTPError as e:
+        raise DsError("上传文件失败 %s：%s"
+                      % (e.code, e.read().decode("utf-8", "ignore")[:200]))
+    biz = (info.get("data") or {}).get("biz_data") or {}
+    fid = biz.get("id")
+    if not fid:
+        raise DsError("上传文件没拿到 id：%s"
+                      % json.dumps(info, ensure_ascii=False)[:200])
+    if wait:
+        _wait_file(token, fid, timeout=timeout)
+    return fid
+
+
 # ---------- 搜索 ----------
 
 def _create_session(token, timeout=30):
@@ -246,8 +339,9 @@ def _norm_results(items):
     return out
 
 
-def _complete(prompt, token=None, search_enabled=True, timeout=45, limit=8):
-    """跑一次网页会话，返回 (结果列表, 回答文本)。"""
+def _complete(prompt, token=None, search_enabled=True, timeout=45, limit=8,
+              file_ids=None):
+    """跑一次网页会话，返回 (结果列表, 回答文本)。file_ids 里的文件/图片会一起发过去。"""
     token = token or load_token()
     token = clean_token(token)
     if not token:
@@ -260,7 +354,7 @@ def _complete(prompt, token=None, search_enabled=True, timeout=45, limit=8):
             "chat_session_id": sid,
             "parent_message_id": None,
             "prompt": prompt,
-            "ref_file_ids": [],
+            "ref_file_ids": list(file_ids or []),
             "thinking_enabled": False,
             "search_enabled": bool(search_enabled),
             "action": None,
@@ -342,10 +436,13 @@ def search(query, token=None, timeout=45, limit=8):
                      timeout=timeout, limit=limit)
 
 
-def ask(prompt, token=None, timeout=90):
-    """纯问答：不联网，直接用网页模型回答，返回文本。"""
+def ask(prompt, token=None, timeout=90, images=None):
+    """纯问答：不联网，直接用网页模型回答，返回文本。images=本地图片路径列表。"""
+    ids = []
+    for p in (images or []):
+        ids.append(upload_file(p, token=token, timeout=timeout))
     _res, text = _complete(prompt, token=token, search_enabled=False,
-                           timeout=timeout, limit=0)
+                           timeout=timeout, limit=0, file_ids=ids)
     if not text:
         raise DsError("DeepSeek 没返回内容")
     return text
@@ -355,12 +452,25 @@ if __name__ == "__main__":
     import sys
     args = [a for a in sys.argv[1:]]
     tok = None
+    imgs = []
+    while "--image" in args:
+        i = args.index("--image")
+        imgs.append(args[i + 1])
+        del args[i:i + 2]
     if "--token" in args:
         i = args.index("--token")
         tok = args[i + 1]
         del args[i:i + 2]
     q = " ".join(args) or "今天有什么新闻"
     t0 = time.time()
+    if imgs:
+        try:
+            ans = ask(q, token=tok, images=imgs)
+            print("耗时 %.1fs（含上传 %d 张图）" % (time.time() - t0, len(imgs)))
+            print(ans)
+        except DsError as e:
+            print("失败：", e)
+        sys.exit(0)
     try:
         res, ans = search(q, token=tok)
         print("耗时 %.1fs，结果 %d 条" % (time.time() - t0, len(res)))

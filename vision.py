@@ -160,6 +160,34 @@ def describe_all(message: str, workspace: str, model: str = MODEL) -> tuple[str,
     return note, done
 
 
+_CAPS: dict[str, bool] = {}
+
+RAW_HINTS = ("看原图", "原图直", "直接看图", "发原图", "不要转述")
+
+
+def supports_vision(model: str) -> bool:
+    """这个模型在 Ollama 里报告了 vision 能力吗？（结果缓存）"""
+    if model in _CAPS:
+        return _CAPS[model]
+    ok = False
+    try:
+        body = json.dumps({"model": model}).encode("utf-8")
+        req = urllib.request.Request(OLLAMA + "/api/show", data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            caps = json.loads(r.read().decode("utf-8")).get("capabilities") or []
+        ok = "vision" in caps
+    except Exception:
+        ok = False
+    _CAPS[model] = ok
+    return ok
+
+
+def wants_raw(message: str) -> bool:
+    """用户话里有没有「看原图」这类要求。"""
+    return any(h in (message or "") for h in RAW_HINTS)
+
+
 if __name__ == "__main__":
     import sys
     for arg in sys.argv[1:]:

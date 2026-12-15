@@ -2736,14 +2736,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "消息为空"}, 400)
         message = expand_at_refs(message, workspace,
                                  allow_abs=self._client_is_local())
-        # 图片：先用本地视觉模型转成文字，纯文本的 9b 模型才能「看」到
-        vision_note, vision_imgs, vision_model = "", [], ""
+        # 图片：默认先用本地视觉模型转成文字；勾了「原图」或说了「看原图」时，
+        # 直接把图片 base64 塞进消息（agent_mini 的 --image，要求模型自己有 vision）。
+        vision_note, vision_imgs, vision_model, raw_imgs = "", [], "", []
         try:
-            from vision import describe_all, MODEL as VMODEL
-            vision_model = VMODEL
-            vision_note, vision_imgs = describe_all(message, workspace, model=VMODEL)
+            import vision as _vision
+            vision_model = _vision.MODEL
+            _paths = _vision.find_images(message, workspace)
+            if _paths:
+                _raw = bool(body.get("visionRaw")) or _vision.wants_raw(message)
+                if _raw and _vision.supports_vision(model):
+                    raw_imgs = _paths
+                else:
+                    vision_note, vision_imgs = _vision.describe_all(message, workspace, model=_vision.MODEL)
         except Exception:
-            vision_note, vision_imgs = "", []
+            vision_note, vision_imgs, raw_imgs = "", [], []
         # 自动联网：用户问的是"最新/今天/价格"这类，先抓一次再交给模型。
         web_source, web_hits = "", []
         if body.get("webAuto", True):
@@ -2792,6 +2799,8 @@ class Handler(BaseHTTPRequestHandler):
         if memory_file:
             cmd += ["--memory", memory_file]
         cmd += ["--report", str(report)]
+        for _p in raw_imgs:
+            cmd += ["--image", str(_p)]
 
         env = os.environ.copy()
         env.pop("PYTHONNOUSERSITE", None)
@@ -2832,7 +2841,10 @@ class Handler(BaseHTTPRequestHandler):
 
         RUNS[run_id] = (proc, user)
         emit({"type": "start", "runId": run_id, "model": model, "workspace": workspace})
-        if vision_imgs:
+        if raw_imgs:
+            emit({"type": "log", "kind": "text", "name": "",
+                  "text": "🖼 原图直送 · %s · %d 张" % (model, len(raw_imgs))})
+        elif vision_imgs:
             emit({"type": "log", "kind": "text", "name": "",
                   "text": "🖼 已识图 · %s · %d 张" % (vision_model, len(vision_imgs))})
         if web_hits:
@@ -2990,6 +3002,12 @@ def main():
         print("  shell补丁：%s%s" % (sstat, ("（%s）" % spath) if spath else ""))
     except Exception as e:      # noqa: BLE001
         print("  shell补丁：检查失败 %s" % e)
+    try:
+        from imgpatch import ensure as ensure_img_patch
+        ipath, istat = ensure_img_patch()
+        print("  图片补丁：%s%s" % (istat, ("（%s）" % ipath) if ipath else ""))
+    except Exception as e:      # noqa: BLE001
+        print("  图片补丁：检查失败 %s" % e)
     try:
         sched_start()
     except Exception:

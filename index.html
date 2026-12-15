@@ -819,6 +819,9 @@
           <label class="appr" title="问题里有“最新 / 今天 / 价格 / 天气”等词时，先抓 5 条搜索结果再作答">
             <input type="checkbox" id="webAuto" checked> 联网
           </label>
+          <label class="appr" title="勾上后图片不转文字，直接把原图发给模型（要求模型支持视觉，gemma4 / qwen3.5 可以，会比较慢）">
+            <input type="checkbox" id="rawImg"> 原图
+          </label>
           <span class="ws" id="wsLabel"></span>
         </div>
       </div>
@@ -2790,6 +2793,7 @@ async function send() {
   const model = $('#modelSel').value || state.cfg.model;
   const autoApprove = $('#autoApprove').checked;
   const webAuto = $('#webAuto').checked;
+  const visionRaw = $('#rawImg') ? $('#rawImg').checked : false;
 
   const key = viewKey();
   const run = {
@@ -2908,7 +2912,7 @@ async function send() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sessionId: run.sessionId,
-        message: text, model, autoApprove, webAuto,
+        message: text, model, autoApprove, webAuto, visionRaw,
         folder: folderName,
         workspace: folderWs || state.cfg.workspace
       })
@@ -3730,6 +3734,13 @@ async function start() {
     try { webBox.checked = localStorage.getItem('am_web') !== '0'; } catch (e) {}
     webBox.addEventListener('change', () => {
       try { localStorage.setItem('am_web', webBox.checked ? '1' : '0'); } catch (e) {}
+    });
+  }
+  const rawBox = $('#rawImg');
+  if (rawBox) {
+    try { rawBox.checked = localStorage.getItem('am_rawimg') === '1'; } catch (e) {}
+    rawBox.addEventListener('change', () => {
+      try { localStorage.setItem('am_rawimg', rawBox.checked ? '1' : '0'); } catch (e) {}
     });
   }
   renderAttach();

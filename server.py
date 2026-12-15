@@ -2736,6 +2736,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"error": "消息为空"}, 400)
         message = expand_at_refs(message, workspace,
                                  allow_abs=self._client_is_local())
+        # 图片：先用本地视觉模型转成文字，纯文本的 9b 模型才能「看」到
+        vision_note, vision_imgs, vision_model = "", [], ""
+        try:
+            from vision import describe_all, MODEL as VMODEL
+            vision_model = VMODEL
+            vision_note, vision_imgs = describe_all(message, workspace, model=VMODEL)
+        except Exception:
+            vision_note, vision_imgs = "", []
         # 自动联网：用户问的是"最新/今天/价格"这类，先抓一次再交给模型。
         web_source, web_hits = "", []
         if body.get("webAuto", True):
@@ -2753,9 +2761,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 web_source, web_hits = "", []
         prompt = message
+        if vision_note:
+            prompt = vision_note + "\n\n" + prompt
         if web_hits:
             from websearch import format_block
-            prompt = format_block(web_source, web_hits) + "\n\n" + message
+            prompt = format_block(web_source, web_hits) + "\n\n" + prompt
         if not exe:
             return self._json({"error": "找不到 agent-mini 可执行文件"}, 500)
         if sid and not can_see(sid, user):
@@ -2822,6 +2832,9 @@ class Handler(BaseHTTPRequestHandler):
 
         RUNS[run_id] = (proc, user)
         emit({"type": "start", "runId": run_id, "model": model, "workspace": workspace})
+        if vision_imgs:
+            emit({"type": "log", "kind": "text", "name": "",
+                  "text": "🖼 已识图 · %s · %d 张" % (vision_model, len(vision_imgs))})
         if web_hits:
             emit({"type": "log", "kind": "text", "name": "",
                   "text": "🌐 已联网 · %s · %d 条" % (web_source or "未知源", len(web_hits))})
